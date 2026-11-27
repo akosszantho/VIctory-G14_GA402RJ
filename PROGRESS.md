@@ -431,3 +431,9 @@ A Belobug `80e504c` root-view clamp **nem elég önmagában**: az első két fut
 - `VICTORY_WINDOW_KB=1024` + `VICTORY_WINDOW_TAILS=1`: PID 15348, Enter 13,74 GiB / 1168 draw. A közös ablakban csak **1/8** használható minta jutott (a jelenet 830–3652 draw és 0–2 fps között ingadozott); az ablakon kívüli pillanatkép 14,68 GiB PM / 830 draw (`debug/metrics-ab-windowtails-*.json`). A naplóban nem volt `0x887A…`, device removal, ERROR vagy panic — de PM-csökkenésre nincs bizonyíték → **inconclusive, elutasítva**, nem próbáltuk tovább vakon.
 - Mindkét futás után a játékot leállítottuk, nem maradt példány. A `texture.rs` és `play.ps1` továbbra is a másik session módosításait tartalmazza, érintetlenül.
 
+### 2026-11-27 20:4x — időbeli bizonyíték a window-copy tartókra (read-only)
+
+- A diag log 16 `what holds it` sorának idősora: 20:19:13-ig a slot-held / list-held / unsized szinte nulla (630→632 élő list, 0–2 ablak), majd **20:19:41-re**, a játékba lépéskor egyszerre ugrik fel: slot 553/2304 MB, list-held 551/2296 MB, unsized 239/956 MB, élő list 632→659. A növekedés a végéig fokozatos: slot 599/2488 MB, list-held 595/2472 MB, unsized 344/1376 MB (20:20:17).
+- A slot-held és list-held darabszám a teljes idősorban szinte azonos (pl. 553 vs 551, 599 vs 595), vagyis **ugyanazok az ablakok szerepelnek mindkét számlálóban**: a descriptor slotok tartják életben a másolatot, és a listák ezért tartják az `Arc<Shadow>`-t. Ez aktív kötés a gameplay indításakor, nem egy fokozatosan szivárgó list-reset életciklus.
+- Következtetés: a listák élettartamának „javítása” nem biztonságos — a slot által hivatkozott másolatot eltávolítani hibás képet vagy device-removal-t okozhat. Az M2 diagnostics-attribúció (top-N minták, overlap) fogja ezt pontosítani; addig **nem történt kód-, sweep- vagy pool-változtatás**.
+

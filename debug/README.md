@@ -295,9 +295,18 @@ powershell -NoProfile -ExecutionPolicy Bypass -File 'debug\capture-window-series
    evidence of a PM reduction — inconclusive and rejected
    (`debug\metrics-ab-windowtails-*.json`). Game stopped after each run; no
    source, binary, `texture.rs` or `play.ps1` changes.
-8. Update `PROGRESS.md` and this file with command output and JSON paths.
+8. Temporal evidence from the 16 diag `what holds it` lines: until 20:19:13
+   slot/list/unsized counts are near zero (630→632 lists), then at gameplay
+   entry (20:19:41) they all jump together (slot 553/2304 MB, list-held
+   551/2296 MB, unsized 239/956 MB, lists 632→659), reaching 599/2488,
+   595/2472 and 344/1376 MB by 20:20:17. Slot-held and list-held counts are
+   almost identical in every sample: descriptor slots keep the copies alive,
+   and lists hold the `Arc<Shadow>` because of them. This is active binding,
+   not a list-reset leak; shortening list lifetime would be unsafe. M2
+   diagnostics will confirm with top-N/overlap samples. No code change made.
+9. Update `PROGRESS.md` and this file with command output and JSON paths.
    Commit/push only stable, built, tested state; clean PNG/log clutter after push.
-9. Server offload: the Hungary machine (Server 2016, integrated GPU only,
+10. Server offload: the Hungary machine (Server 2016, integrated GPU only,
    1000 Mbps + Tailscale, poor local net) cannot run the game or loan RAM over
    the network. Only build/log/git-mirror/artifact offload is practical, and
    only after local RAM/stability is solved.
