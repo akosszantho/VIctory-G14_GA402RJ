@@ -161,6 +161,43 @@ Commands, debugging switches and upstream's own description:
 [docs/README-fxceless.md](docs/README-fxceless.md). Every `VICTORY_...` switch is
 described in a comment where it is read.
 
+### Local profile: G14 + RX 7900 XTX
+
+This fork's tested local profile lives on the `g14/local-main` branch of
+`https://github.com/akosszantho/VIctory-G14_GA402RJ.git`. The `origin` remote
+points upstream and returns 403 for this user, so do not push there.
+
+Start the supplied GTA 6 executable from a separate PowerShell session with:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File 'C:\Users\akosszantho\Projects\VIctory-7900XTX\scripts\play-gta6.ps1'
+```
+
+That wrapper calls exactly:
+
+```powershell
+& '.\scripts\play.ps1' -Safe -ThrottleWatchdog -Build release -Exe 'C:\Users\akosszantho\Desktop\GTA6.Xbox.v1.0.2.1-CYBERLEEK\game_scarlett_master.exe'
+```
+
+`-ThrottleWatchdog` and the 14 GiB job limit are mandatory on this machine.
+Only change environment values through `play.ps1 -More @{NAME='value'}`; the
+launcher clears inherited `VICTORY_*` values. The GTA 6 folder is read-only:
+only its EXE may be started, never edited or deleted.
+
+The low-memory renderer profile is selected automatically below 24 GiB of RAM
+or 10.5 GiB of VRAM. `VICTORY_HELD_LEVELS`, `VICTORY_LAZY_TEXTURES` and
+`VICTORY_TEXTURE_GUARD` must never be `0`. The current HUD is a compact,
+alpha-blended 320x176 corner box: `F3` toggles it, `VICTORY_PANEL=0` hides it,
+`VICTORY_PANEL_FULL=1` restores the old 540x354 layout, and
+`VICTORY_PANEL_BLEND=0` restores the opaque copy-only blit if a driver rejects
+the blend pipeline.
+
+Character movement was visually confirmed by the user. RAM/commit growth
+after the world load and the `0x887A0020` device-removal problem are still
+open; see [debug/README.md](debug/README.md) for the bug ledger, forbidden
+experiments and same-window A/B measurement scripts. No `cool_fox` merge until
+those are resolved.
+
 ## What is different here
 
 In short; the reasons and the measurements are in [docs/findings.md](docs/findings.md).

@@ -1,0 +1,13 @@
+{
+    "time":  "2026-11-27 17:38:50",
+    "pid":  18788,
+    "title":  "Americas | VIctory 2 fps 434.6 ms/frame 556 draws/frame",
+    "fps":  2,
+    "draws_per_frame":  556,
+    "pm_gib":  13.05,
+    "ws_gib":  1.286,
+    "phys_avail_gib":  1.27,
+    "commit_avail_gib":  0.65,
+    "focused":  true,
+    "pressed_enter":  true
+}

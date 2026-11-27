@@ -1,0 +1,13 @@
+{
+    "time":  "2026-11-27 17:49:43",
+    "pid":  22900,
+    "title":  "Americas | VIctory 0 fps 3571.6 ms/frame 4038 draws/frame",
+    "fps":  0,
+    "draws_per_frame":  4038,
+    "pm_gib":  13.07,
+    "ws_gib":  0.387,
+    "phys_avail_gib":  2.28,
+    "commit_avail_gib":  0.84,
+    "focused":  true,
+    "pressed_enter":  true
+}

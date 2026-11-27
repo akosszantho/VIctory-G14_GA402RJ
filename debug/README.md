@@ -1,0 +1,249 @@
+# Debug handoff / bug ledger
+
+Read this before touching the game, builds, or branches. Append new findings here.
+Last update: 2026-11-27 (local session).
+
+## Hard rules
+
+- GTA6 folder `C:\Users\akosszantho\Desktop\GTA6.Xbox.v1.0.2.1-CYBERLEEK` is
+  read-only: only start its EXE. Do not edit/delete anything there.
+- Exact launch profile:
+  `& '.\scripts\play.ps1' -Safe -ThrottleWatchdog -Build release -Exe 'C:\Users\akosszantho\Desktop\GTA6.Xbox.v1.0.2.1-CYBERLEEK\game_scarlett_master.exe'`
+  User wrapper: `scripts\play-gta6.ps1` (same args, accepts `-More @{...}`).
+  `-ThrottleWatchdog` is mandatory; keep the 14 GiB job limit.
+- RAM order: measure first; then VIctory-owned allocations; then proven pool/arena;
+  then lazy VEH; own idle arena decommit last. No blind decommit, no unproven patch.
+- Do not set `VICTORY_HELD_LEVELS`, `VICTORY_LAZY_TEXTURES`, or
+  `VICTORY_TEXTURE_GUARD` to `0`. Keep HUD, device-loss and RAM switches.
+- `VICTORY_LIST_POOL=0` is forbidden except the already-finished one-off diagnostic.
+  `VICTORY_TEXTURE_POOL=0` was only a device-loss isolation test and did not help.
+- `cool_fox` merge gate: controllable gameplay and character movement were
+  confirmed by the user at 2026-11-27 ~18:2x. Do not merge yet anyway: commit
+  only stable, built, measured state, and RAM/stability is still unresolved.
+- No force push. Push only stable, committed, built state. Local branch
+  `g14/local-main` is pushed; `g14/main` diverged; `origin` returns 403.
+
+## Current run state
+
+At 18:12 the user started `scripts\play-gta6.ps1` in a separate session:
+
+- `play-gta6.ps1` PIDs: `24420`, `6248`
+- `victory.exe` PID: `23072`
+- command: exact GTA6 EXE with `--execute --console series-s`
+- first read: title `Americas`, PM 7.27 GiB, WS 0.041 GiB, responding, no fps/draw
+  count in the caption. It had not reached gameplay when a read-only sample waited
+  300 s and timed out.
+- We then attached to PID `23072` and sent Enter via `debug\capture-metrics.ps1`;
+  that command was still running in the background when this file was written.
+  **Check live processes before acting; do not start a second copy while one runs.**
+
+Useful process check:
+
+```powershell
+Get-CimInstance Win32_Process | Where-Object {
+  $_.Name -eq 'victory.exe' -or ($_.Name -match '^(powershell|pwsh)\.exe$' -and $_.CommandLine -match 'play(-gta6)?\.ps1')
+} | Select-Object Name,ProcessId,CreationDate,CommandLine | Format-List
+```
+
+## Bug ledger
+
+### Resolved by user: gameplay / input proof
+
+- `W` reaches the OS and the stand-in pad path: `GetAsyncKeyState(VK_W)` was
+  `0x8000` while held and `0x0000` after release. The `W` key maps to fallback
+  pad `left_y = 1.0` even without `VICTORY_KBM_GTA=1`.
+- At 2026-11-27 ~18:2x the user reported “most már tudok mozogni” while the game
+  was in gameplay. **User visual confirmation is accepted**: controllable
+  gameplay and character movement are now established for the `cool_fox` gate.
+  The programmatic pixel-diff JSONs still say `w_movement_proven=false` because
+  loading/cutscene animation dominated those captures; do not use them to deny
+  the user-confirmed result.
+- Temporary `tracing` proof in `gameinput.rs::poll` was reverted; clean release
+  rebuilt (`build_exit=0`, gameinput tests 9/9). No merge was performed yet.
+
+### Open: world-load FPS drop + RAM growth
+
+- After loading begins, the caption often swings between 0–4 fps and
+  500–6500 draws/frame; watchdog throttles 0.1–8.9 s frames.
+- Private bytes climb from ~7 GiB to ~13–14.8 GiB; free physical RAM/commit
+  often falls below 1 GiB. The 14 GiB job limit and throttle watchdog keep the
+  process alive but not playable.
+- `PROGRESS.md` allocation census: ~590 new small/medium private regions during
+  world load (64 KiB–8 MiB and 8–64 MiB buckets). Large XMem ranges did not grow.
+- Title-side burst is not the only suspect: ~4 MiB regions match VIctory
+  `host.rs::take_chunk` / `shadow.rs::WINDOW` upload chunks; ~15.8 MiB heap
+  segments match `copystat.rs::Counting` / process heap.
+- Texture-specific suspicion (current task): after loading starts, texture
+  staging/upload/pool/sweep behavior may add RAM and stall frames. Need evidence
+  from `copystat`, `pool`, `texture`, and `residency` counters before any change.
+
+### Rejected / do not repeat
+
+- Unsafe `residency.rs`/`host.rs` patch: reverted.
+- `host/panel.rs` HUD upload gate: rejected. PM 13.22 → 13.60 GiB, draws
+  762 → 7282; different game state, no proven win.
+- `VICTORY_CARD_BUFFERS_MIN_MB=1`: rejected by A/B. On: 1110 draws/frame,
+  PM 14.89 GiB, commit avail 0.51 GiB. Off: 709 draws/frame, PM 14.60 GiB,
+  commit avail 1.12 GiB. Changed nothing in source.
+- Graphics-minimum overrides and pipeline/worker/lock experiments did not reach
+  controllable gameplay; many were false positives (stuck at 1543 shaders /
+  7 binds / frame ~160).
+- `VICTORY_LIST_POOL=0` diagnostic (run67) did not fix `0x887A0020`; forbidden now.
+- `VICTORY_TEXTURE_POOL=0` (run73) did not fix device removal and grew the
+  texture-index queue to 5366 waiting slots; not a RAM fix.
+- Lazy virtual/VEH write-fault path caused access violations in our own code;
+  `VICTORY_LAZY_VIRTUAL` stays off in `-Safe`.
+
+### Driver/device removal
+
+- Current persistent failure after the world binds: `0x887A0005` mesh/root
+  refused followed by `0x887A0020` driver internal error, usually empty DRED.
+- Ruled out by prior runs: OOM alone (held 36.85 GB commit still failed),
+  PSO parallelism/full lock, debug layer/GBV, render scale, host display mode,
+  upscaler/output resolution, heap-sync threading, command-list pool,
+  texture pool, sweep, index-pick delayed mirror, bind cache, alias copy,
+  depth twins, late waits, many individual pipeline skips.
+- The older wild `0xffff02...` page fault disappeared after clamp/raw-twin/null
+  buffer work; the remaining `0x887A0020` is a different, still-open problem.
+
+## Texture-path findings (read-only investigation, 2026-11-27)
+
+Bottom line: current evidence does **not** support “VIctory texture pool/staging is
+the main 14 GiB leak”. The key sample had only 16 MB host title-memory copies,
+8 MB staging, 573 MB host textures and 852 MB layer allocations while private
+bytes rose from ~8,146 MB to 11.13 GiB / WS 5.13 GiB (`PROGRESS.md:285`).
+XMem physical-page requests are **title-requested backing memory**, not renderer
+staging (`PROGRESS.md:292`, `xmem.rs:1065-1103`). Texture work can still amplify
+the stall after load, but no texture switch has been shown to drive the
+500–6500 draws/frame swings.
+
+### Code map / ownership
+
+- Texture pass and per-frame limits: `draw.rs:2344-2472`, `:2482-2503`.
+  `VICTORY_TEXTURE_STAGE_MB` at `:2355-2368`, `VICTORY_TEXTURE_STAGE_MS` at
+  `:2463-2466`, `VICTORY_TEXTURE_CATCHUP=0` at `:2467-2472`. Because the stage MB
+  is explicitly set in `play.ps1:347`, `residency::prefetch_limit` is bypassed
+  at `draw.rs:2486-2488`.
+- First use / staging claim / deferred prelude: `texture.rs:725-808`; upload
+  claim: `:810-878`; `CopyTextureRegion`: `:883-917`; refresh/watch/hash/detile:
+  `:1213-1387`.
+- Staging allocation and pressure refusal: `texture.rs:1833-1942`
+  (pooled piece `:1888-1889`, fallback `host.upload_buffer(total)` and
+  `note_staging_deferred()` `:1890-1908`).
+- Staging pool: `pool.rs:380-418`, gate `pool.rs:87-90`, 64 MiB blocks/spares
+  `:28-39`, pressure reclaim `:41-69`, ripe blocks `:92-106`.
+- Host texture copies/budget: `resource.rs:1609-1738`, `:1754-1803` (budget),
+  `:1805-1835` (card room), `:1855-1870` (room percent).
+- Idle sweep/eviction: `resource.rs:2090-2236`; `VICTORY_TEXTURE_SWEEP=0` at
+  `:2117-2120`, `whole` at `:2162-2175`.
+- Residency gates: `residency.rs:40-44`, `:75-80`, `:82-87`, `:91-114`,
+  `:124-130`, `:162-191`. Current 3/4 GiB enter and 5/6 GiB exit thresholds are
+  at `:124-130`; the later 6/8 proposal was unproven and reverted.
+
+### VIctory-owned vs title-owned
+
+- **Title-requested / title-touched:** XMem virtual reservations and physical
+  pages (`xmem.rs:89-120`, `:1065-1103`, `:1138-1151`, `:2795-2832`), title
+  D3D12 textures/buffers and title writes.
+- **VIctory-owned:** host texture mirrors (`resource.rs:1609-1738`), texture
+  staging and staging pool (`texture.rs:1833-1942`, `pool.rs:389-418`), placed
+  texture blocks (`pool.rs:28-39`, `:92-106`, `:647-727`), window copies of
+  title-by-address memory (`shadow.rs:5320-5345`, `:2949-2960`), card/shared
+  buffer mirrors (`shadow.rs:210-247`, `:365-442`, `:395-442`, `:5476-5502`),
+  scratch/list chunks (`host.rs:2022-2038`), HUD/views/library.
+- Counters/log lines: `copystat.rs:808-950`, `:1021-1054`, periodic
+  `log_memory()` at `:1551`; texture queue counters `draw.rs:728`, `:783`,
+  `:2424-2427`; card accounting gate `draw.rs:2258-2270`.
+
+### Safe next measurements (ranked)
+
+1. Matched A/B of the card-buffer cap only: current `VICTORY_CARD_BUFFERS_MB=64`
+   (`play.ps1:346`) vs `0` via `-More`. `MB=0` caps VRAM-side copies
+   (`shadow.rs:395-442`); PC-side shared buffers remain. Keep the 14 GiB cap and
+   watchdog, same scene/draw threshold, capture PM/WS/free/commit and copystat
+   “made upload/shared/card buffers”, “title window copies”, “texture host
+   copies”, “staging pool”, “live texture staging”.
+2. One attribution run with observability only:
+   `-More @{VICTORY_MEMORY_CATEGORIES='1'; VICTORY_CARD_ACCOUNTING='1'}`.
+   Read `copystat.rs:1021-1054` and `draw.rs:2258-2270`; do not change code.
+3. Check `HEAP_TEXTURES_WAITING` / `HEAP_TEXTURES_QUEUE`
+   (`draw.rs:2424-2427`, `host.rs:9451`, `:9549`) and residency pressure fields
+   at the same gameplay draw threshold. If draws explode but the queue is small,
+   texture staging is not driving draws; if the queue is large, staged bytes/time
+   are the throttle point.
+4. Only after those measurements consider a narrow patch. Do **not** propose
+   blind decommit, `VICTORY_TEXTURE_POOL=0`, `VICTORY_KEEP_FREED=0`,
+   `VICTORY_RIPE_BLOCKS=0`, or `VICTORY_POOL_SMALL=1`.
+
+## HUD change (2026-11-27, built and tested)
+
+- User asked for a smaller, translucent resource monitor. `host/panel.rs` now
+  uses a 320x176 logical canvas by default (640x352 at 4K), without the frame
+  graph and per-core bars but with FPS/ms/draw/GPU/VRAM/RAM/commit/drop.
+- Background colours encode alpha `0x59`; text and live bars encode `0xFF`.
+  The panel records an `SrcAlpha/InvSrcAlpha` blended triangle over the box,
+  so the game shows through. The old opaque `CopyTextureRegion` blit remains
+  as `VICTORY_PANEL_BLEND=0`; `VICTORY_PANEL_FULL=1` restores 540x354.
+  `VICTORY_PANEL=0` and F3 still hide/toggle it.
+- VIctory-owned upload memory falls from ~3.06 MiB to ~0.90 MiB at 1x and
+  from ~12.2 MiB to ~3.6 MiB at 2x (four buffers).
+- `cargo check --locked -p victory-gpu --lib`: exit 0.
+  `cargo test --locked -p victory-gpu --lib host::panel`: 8 passed, 0 failed.
+  `cargo build --locked --release -p victory`: exit 0, SHA256
+  `257A2E24310C99FBC4D9A5F9CE542C9AFCCB1FB053A5B30AA01FCD043A96BF33`.
+- The game was stopped on user request before the build (`victory.exe` PID
+  21456 and the associated play/metric PowerShell). No game was started
+  again until after the push.
+- `crates/victory-gpu/src/queue.rs` has an uncommitted Xbox queue no-op vtable
+  entry from another agent; it was not overwritten and it is in this build.
+
+## Measurement scripts
+
+- `scripts\play-gta6.ps1` — user launch wrapper, exact safe profile.
+- `debug\capture-metrics.ps1` — focus, optional Enter, one before/after snapshot.
+- `debug\capture-window.ps1` — waits for one frame inside a draw/fps window.
+- `debug\capture-window-series.ps1` — **new**: collects several samples only in
+  the draw/fps window and writes median/mean/min/max JSON. Use identical window
+  for A/B. Example:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File 'debug\capture-window-series.ps1' -TargetPid <PID> -DrawMin 500 -DrawMax 2500 -FpsMin 0.5 -Samples 8 -IntervalMs 500 -Variant 'baseline' -OutJson 'debug\metrics-scratch-default.json'
+```
+
+- `debug\prove-w-sequence.ps1`, `debug\analyze-w-sequence.ps1`,
+  `debug\ocr-file.ps1`, `debug\hold-key.ps1` — input/picture evidence tools.
+  The model cannot reliably read images; use OCR + programmatic diff + user
+  visual confirmation.
+
+## Existing small evidence files
+
+- `debug\metrics-before.json`: baseline before panel experiment, 762 draws,
+  PM 13.22 GiB, commit avail 0.32 GiB.
+- `debug\metrics-after-panel-gate.json`: rejected panel gate, 7282 draws,
+  PM 13.60 GiB, commit avail 1.07 GiB.
+- `debug\metrics-card-buffers-on-600-1200.json` / `-off-600-1200.json`: A/B above.
+- `debug\w-movement-analysis.json`, `debug\w-movement-proof.json`,
+  `debug\w-movement-sequence.json`: W proof attempts, all false.
+- `debug\metrics-w-stable-enter.json`, `debug\w-stable-gate.json`: recent
+  gameplay entry/gate; draw count moved from 526 to 3527 in 33 s, so single-frame
+  comparisons are unreliable.
+
+## Next actions for the other agent
+
+1. Check live processes first. If the user's game is running, attach read-only;
+   do not kill it or start a second copy unless explicitly asked.
+2. Texture-path investigation is already in this file above. Do not redo it:
+   the main growth is title-touched memory, while VIctory texture/staging pools
+   were small in the key sample. Texture work can amplify the stall, not prove
+   the leak.
+3. First matched A/B: current `VICTORY_CARD_BUFFERS_MB=64` vs `0` via `-More`,
+   using `debug\capture-window-series.ps1` with identical draw/fps windows.
+   Keep only if PM and commit avail improve with no fps/draw regression.
+   `VICTORY_SCRATCH_POOL=0` is the second VIctory-owned candidate if that is
+   inconclusive; it is not on the forbidden list.
+4. For attribution, use observability only:
+   `-More @{VICTORY_MEMORY_CATEGORIES='1'; VICTORY_CARD_ACCOUNTING='1'}`.
+   Check `HEAP_TEXTURES_WAITING` / `HEAP_TEXTURES_QUEUE` and copystat category
+   lines at the same gameplay draw threshold, not at the 11-draw menu.
+5. Update `PROGRESS.md` and this file with command output and JSON paths.
+   Commit/push only stable, built, tested state; clean PNG/log clutter after push.

@@ -24,6 +24,9 @@ public class CapMetrics {
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] public static extern void SwitchToThisWindow(IntPtr h, bool altTab);
+  [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr h);
+  [DllImport("user32.dll")] public static extern IntPtr SetActiveWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
   [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
   [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint a, uint b, bool attach);
   [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
@@ -67,22 +70,32 @@ function Title {
   return $t.ToString()
 }
 
-[void][CapMetrics]::ShowWindow($script:hwnd, 9)
-[CapMetrics]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero)
-[void][CapMetrics]::SetForegroundWindow($script:hwnd)
-[void][CapMetrics]::SwitchToThisWindow($script:hwnd, $true)
-[CapMetrics]::keybd_event(0x12, 0, [CapMetrics]::KEYUP, [UIntPtr]::Zero)
-Start-Sleep -Milliseconds 300
-if ([CapMetrics]::GetForegroundWindow() -ne $script:hwnd) {
-  [uint32]$fgPid = 0
-  $fg = [CapMetrics]::GetForegroundWindow()
-  $fgThread = [CapMetrics]::GetWindowThreadProcessId($fg, [ref]$fgPid)
-  [void][CapMetrics]::AttachThreadInput([CapMetrics]::GetCurrentThreadId(), $fgThread, $true)
+$focused = $false
+for ($try = 1; $try -le 6 -and -not $focused; $try++) {
+  [void][CapMetrics]::ShowWindow($script:hwnd, 9)
+  [CapMetrics]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero)
+  [void][CapMetrics]::BringWindowToTop($script:hwnd)
   [void][CapMetrics]::SetForegroundWindow($script:hwnd)
-  [void][CapMetrics]::AttachThreadInput([CapMetrics]::GetCurrentThreadId(), $fgThread, $false)
-  Start-Sleep -Milliseconds 300
+  [void][CapMetrics]::SwitchToThisWindow($script:hwnd, $true)
+  [CapMetrics]::keybd_event(0x12, 0, [CapMetrics]::KEYUP, [UIntPtr]::Zero)
+  if ([CapMetrics]::GetForegroundWindow() -ne $script:hwnd) {
+    [uint32]$fgPid = 0
+    $fg = [CapMetrics]::GetForegroundWindow()
+    $fgThread = [CapMetrics]::GetWindowThreadProcessId($fg, [ref]$fgPid)
+    $gameThread = [CapMetrics]::GetWindowThreadProcessId($script:hwnd, [ref]$fgPid)
+    [void][CapMetrics]::AttachThreadInput([CapMetrics]::GetCurrentThreadId(), $fgThread, $true)
+    [void][CapMetrics]::AttachThreadInput([CapMetrics]::GetCurrentThreadId(), $gameThread, $true)
+    [void][CapMetrics]::SetForegroundWindow($script:hwnd)
+    [void][CapMetrics]::SetActiveWindow($script:hwnd)
+    # A brief topmost flip defeats a terminal that keeps itself above the game.
+    [void][CapMetrics]::SetWindowPos($script:hwnd, [IntPtr](-1), 0, 0, 0, 0, 0x43)
+    [void][CapMetrics]::SetWindowPos($script:hwnd, [IntPtr](-2), 0, 0, 0, 0, 0x43)
+    [void][CapMetrics]::AttachThreadInput([CapMetrics]::GetCurrentThreadId(), $fgThread, $false)
+    [void][CapMetrics]::AttachThreadInput([CapMetrics]::GetCurrentThreadId(), $gameThread, $false)
+  }
+  Start-Sleep -Milliseconds 400
+  $focused = [CapMetrics]::GetForegroundWindow() -eq $script:hwnd
 }
-$focused = [CapMetrics]::GetForegroundWindow() -eq $script:hwnd
 if (-not $focused) { throw 'Game is not foreground; input would be ignored' }
 
 if ($PressEnter) {

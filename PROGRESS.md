@@ -380,3 +380,20 @@ A Belobug `80e504c` root-view clamp **nem elég önmagában**: az első két fut
 - `debug/metrics-after-panel-gate.json`: 7282 draws/frame, 0 fps, PM 13,60 GiB, WS 1,592 GiB, phys avail 0,96 GiB, commit avail 1,07 GiB. A baseline 762 draws/frame, 1 fps, PM 13,22 GiB, commit avail 0,32 GiB volt — **teljesen más játékállapot**, ezért a commit-különbség nem tulajdonítható a 3 MiB-os HUD-gate-nek. A PM nem csökkent, hanem nőtt. A baseline naplóban 0 `no shared buffer` és 0 `E_OUTOFMEMORY` volt, tehát nem volt melyik allokációs hibát megelőzni.
 - A változtatást visszaállítottuk (`git diff` üres a `panel.rs`-re), és a release EXE-t újraépítettük a tiszta commitból (`cargo build --locked --release -p victory`, exit 0). Nem tartunk meg mérés nélküli „-optimalizációt”.
 - A 8,29 GiB-os ETL/XML, a futási logok és a képernyőképek lokálisan is törlésre kerülnek; a kis mérési JSON-ek és a mérőscriptek megmaradnak. Csak a build/testelt, commitelt állapot kerül pushra.
+
+### 2026-11-27 18:2x — felhasználói mozgásigazolás, RAM-probléma
+
+- A felhasználó a saját sessionjében vizuálisan igazolta: **„mostmar tudok mozogni”**. Ez teljesíti a `cool_fox` merge input-feltételét; önmagában még nem indokolt merge, mert a RAM és a stabilitás megoldatlan.
+- A programmatic pixel-diff JSON-ek továbbra is `w_movement_proven=false`-t mutatnak, mert a loading/cutscene animáció elnyomta a W-jelet; ezek nem cáfolják a felhasználói igazolást.
+- A játék ebben az állapotban is 2 fps / 3683 draws/frame körül ingadozott, PM 16,44 GiB, WS 1,617 GiB. A fő hátralevő gond a betöltés utáni RAM/commit-növekedés és az FPS-esés.
+- Textúra-helyzet tisztázása (csak olvasó vizsgálat): a fő növekedés nem a VIctory texture pool/staging; a kulcsmintában 16 MB host title-copy, 8 MB staging, 573 MB host textúra mellett nőtt a private 8,1 → 11,1 GiB-re. A textúra-út inkább erősítheti a stallt. Részletek és kódsorok: `debug/README.md`.
+- Új mérőscript: `debug/capture-window-series.ps1` (több minta azonos draw/fps ablakban). Az első futtatás PowerShell-ben a `-Samples` paraméter és a `$samples` tömb névütközése miatt bukott (case-insensitive változók, `[int]` paraméter); a lokális tömb `$sampleList` lett, újramérés készen áll.
+
+### 2026-11-27 — kisebb, átlátszó erőforrás-kijelző
+
+- A felhasználói kérés: a HUD ne takarja el a fél képernyőt. A `host/panel.rs` alaprajza 540×354-ről **320×176** logikai pixelre csökkent (4K-n 1080×708 helyett 640×352), a frame-grafikon és a per-core sorok nélkül, de az FPS/ms/draw/GPU/VRAM/RAM/commit/drop számok megmaradtak.
+- A háttérszínek alpha értéke `0x59`, a szöveg és az élő sávok `0xFF`; a panel most `SrcAlpha/InvSrcAlpha` blendelő graphics pipeline-t használ, ezért a játék látszik a sötét doboz alatt. A régi, opak `CopyTextureRegion` blit megmaradt tartalék útvonalnak (`VICTORY_PANEL_BLEND=0`), a teljes régi elrendezés pedig `VICTORY_PANEL_FULL=1`-gyel állítható vissza. F3 és `VICTORY_PANEL=0` változatlan.
+- A mérhető RAM-nyereség a négy upload bufferen és a kártya-oldali másolaton van: 1x-en ~3,06 MiB → ~0,90 MiB, 2x-en ~12,2 MiB → ~3,6 MiB upload. Ez kis, de biztos, VIctory-tulajdonú allokáció; nem érinti a title memóriáját.
+- Ellenőrzés: `cargo check --locked -p victory-gpu --lib` exit 0; `cargo test --locked -p victory-gpu --lib host::panel` 8 passed / 0 failed; `cargo build --locked --release -p victory` exit 0. Release SHA256: `257A2E24310C99FBC4D9A5F9CE542C9AFCCB1FB053A5B30AA01FCD043A96BF33`.
+- A játékot a felhasználó kérésére leállítottuk a build előtt (`victory.exe` PID 21456 és a hozzá tartozó `play`/mérő PowerShell). A `queue.rs`-ben egy másik agent Xbox queue no-op vtable bejegyzése is benne van; nem írtuk felül, és a release build azt is lefordította.
+

@@ -11,8 +11,11 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::core::{PCSTR, s};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F3};
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
@@ -24,9 +27,27 @@ const EVERY: Duration = Duration::from_millis(250);
 /// Base 5x7 glyph bitmap size.
 const GLYPH: (u32, u32) = (5, 7);
 
-/// Logical canvas dimensions (1x at <=1600p, 2x at 4K).
+/// Full (legacy) canvas dimensions, kept for `VICTORY_PANEL_FULL=1`.
 const BASE_W: u32 = 540;
 const BASE_H: u32 = 354;
+
+/// Compact canvas: the default. About a third of the old area, so both the
+/// four upload buffers and the card-side copy are much smaller.
+const COMPACT_W: u32 = 320;
+const COMPACT_H: u32 = 176;
+
+/// The HUD is compact unless the full layout is asked for explicitly.
+fn compact() -> bool {
+    static FULL: OnceLock<bool> = OnceLock::new();
+    !*FULL.get_or_init(|| std::env::var_os("VICTORY_PANEL_FULL").is_some_and(|v| v == "1"))
+}
+
+/// Alpha blending is the default. `VICTORY_PANEL_BLEND=0` restores the old
+/// opaque copy-only blit if a driver ever rejects the blend pipeline.
+fn blend() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PANEL_BLEND").is_none_or(|v| v != "0"))
+}
 
 /// How many recent frames the live frame-time graph keeps.
 const HISTORY: usize = 172;
@@ -131,9 +152,14 @@ const fn glyph(c: u8) -> [u8; 7] {
     }
 }
 
-/// The box's size in pixels.
-const fn size(scale: u32) -> (u32, u32) {
-    (BASE_W * scale, BASE_H * scale)
+/// The box's size in pixels for the selected layout.
+fn size(scale: u32) -> (u32, u32) {
+    let (w, h) = if compact() {
+        (COMPACT_W, COMPACT_H)
+    } else {
+        (BASE_W, BASE_H)
+    };
+    (w * scale, h * scale)
 }
 
 /// Integer scale for the swap-chain height: 1x up to 1440p, 2x at 4K.
@@ -144,7 +170,9 @@ fn scale(height: u32) -> u32 {
 /// Bytes per pixel for a supported swap-chain format.
 fn bpp(format: DXGI_FORMAT) -> Option<usize> {
     match format {
-        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_R10G10B10A2_UNORM => Some(4),
+        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_R10G10B10A2_UNORM => {
+            Some(4)
+        }
         DXGI_FORMAT_R16G16B16A16_FLOAT => Some(8),
         _ => None,
     }
@@ -163,16 +191,38 @@ fn f32_to_f16(v: f32) -> u16 {
     h_exp | h_mant
 }
 
-/// Encodes an RGB colour into `dst` (length == `bpp(format)`).
-fn encode(format: DXGI_FORMAT, [r, g, b]: [u8; 3], dst: &mut [u8]) {
+/// Background colours are translucent, text and live bars stay opaque.
+/// With the blend pipeline this lets the game show through the dark box;
+/// with the copy-only fallback the swap chain ignores the alpha.
+fn alpha(color: [u8; 3]) -> u8 {
+    if color == BG || color == BORDER || color == GRAPH_BG || color == GRAPH_GRID || color == BAR_BG
+    {
+        0x59
+    } else {
+        0xFF
+    }
+}
+
+/// Encodes an RGB colour and its HUD alpha into `dst` (length == `bpp(format)`).
+fn encode(format: DXGI_FORMAT, color: [u8; 3], dst: &mut [u8]) {
+    let [r, g, b] = color;
+    let a = alpha(color);
     match format {
-        DXGI_FORMAT_R8G8B8A8_UNORM => dst[..4].copy_from_slice(&[r, g, b, 0xFF]),
-        DXGI_FORMAT_B8G8R8A8_UNORM => dst[..4].copy_from_slice(&[b, g, r, 0xFF]),
+        DXGI_FORMAT_R8G8B8A8_UNORM => dst[..4].copy_from_slice(&[r, g, b, a]),
+        DXGI_FORMAT_B8G8R8A8_UNORM => dst[..4].copy_from_slice(&[b, g, r, a]),
         DXGI_FORMAT_R10G10B10A2_UNORM => {
             let r10 = (u32::from(r) * 1023 / 255) & 0x3FF;
             let g10 = (u32::from(g) * 1023 / 255) & 0x3FF;
             let b10 = (u32::from(b) * 1023 / 255) & 0x3FF;
-            let word = r10 | (g10 << 10) | (b10 << 20) | (0x3 << 30);
+            // Two alpha bits: 1/3 for the background, full for the text.
+            let a2 = if a >= 0xC0 {
+                0x3
+            } else if a == 0 {
+                0x0
+            } else {
+                0x1
+            };
+            let word = r10 | (g10 << 10) | (b10 << 20) | (a2 << 30);
             dst[..4].copy_from_slice(&word.to_le_bytes());
         }
         DXGI_FORMAT_R16G16B16A16_FLOAT => {
@@ -184,7 +234,7 @@ fn encode(format: DXGI_FORMAT, [r, g, b]: [u8; 3], dst: &mut [u8]) {
             dst[0..2].copy_from_slice(&to_h(r).to_le_bytes());
             dst[2..4].copy_from_slice(&to_h(g).to_le_bytes());
             dst[4..6].copy_from_slice(&to_h(b).to_le_bytes());
-            dst[6..8].copy_from_slice(&0x3C00u16.to_le_bytes());
+            dst[6..8].copy_from_slice(&f32_to_f16(f32::from(a) / 255.0).to_le_bytes());
         }
         _ => {}
     }
@@ -199,7 +249,11 @@ struct Canvas {
 
 impl Canvas {
     fn new(w: u32, h: u32, fill: [u8; 3]) -> Canvas {
-        Canvas { w: w as usize, h: h as usize, rgb: vec![fill; (w * h) as usize] }
+        Canvas {
+            w: w as usize,
+            h: h as usize,
+            rgb: vec![fill; (w * h) as usize],
+        }
     }
 
     fn rect(&mut self, x: u32, y: u32, w: u32, h: u32, color: [u8; 3]) {
@@ -278,7 +332,9 @@ impl Canvas {
 
 /// Private committed bytes of the current process.
 fn process_private_bytes() -> u64 {
-    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut c = PROCESS_MEMORY_COUNTERS {
         cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
@@ -329,9 +385,22 @@ fn gpu_info(host: &Host) -> (String, Option<u64>) {
     let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
         return ("GPU".to_owned(), None);
     };
-    let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
-    let name = String::from_utf16_lossy(&desc.Description[..end]).trim().to_owned();
-    (if name.is_empty() { "GPU".to_owned() } else { name }, Some(desc.DedicatedVideoMemory as u64))
+    let end = desc
+        .Description
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(desc.Description.len());
+    let name = String::from_utf16_lossy(&desc.Description[..end])
+        .trim()
+        .to_owned();
+    (
+        if name.is_empty() {
+            "GPU".to_owned()
+        } else {
+            name
+        },
+        Some(desc.DedicatedVideoMemory as u64),
+    )
 }
 
 /// System RAM: `(used_phys, total_phys, used_commit, total_commit)` in bytes.
@@ -382,15 +451,25 @@ impl CpuMeter {
                 return None;
             }
             let p = GetProcAddress(ntdll, c"NtQuerySystemInformation".as_ptr().cast())?;
-            Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, NtQuery>(p))
+            Some(std::mem::transmute::<
+                unsafe extern "system" fn() -> isize,
+                NtQuery,
+            >(p))
         });
         let Some(query) = query else { return };
-        let n = std::thread::available_parallelism().map_or(8, |n| n.get()).min(64);
+        let n = std::thread::available_parallelism()
+            .map_or(8, |n| n.get())
+            .min(64);
         let mut buf = vec![SysProcPerfInfo::default(); n];
         let mut ret = 0u32;
         // SystemProcessorPerformanceInformation = 8.
         let status = unsafe {
-            query(8, buf.as_mut_ptr().cast(), (buf.len() * size_of::<SysProcPerfInfo>()) as u32, &mut ret)
+            query(
+                8,
+                buf.as_mut_ptr().cast(),
+                (buf.len() * size_of::<SysProcPerfInfo>()) as u32,
+                &mut ret,
+            )
         };
         if status < 0 {
             return;
@@ -399,7 +478,10 @@ impl CpuMeter {
         if count == 0 {
             return;
         }
-        let now: Vec<(i64, i64)> = buf[..count].iter().map(|p| (p.idle, p.kernel + p.user)).collect();
+        let now: Vec<(i64, i64)> = buf[..count]
+            .iter()
+            .map(|p| (p.idle, p.kernel + p.user))
+            .collect();
         if self.prev.len() == count {
             self.cores_pct.clear();
             let mut sum = 0.0f32;
@@ -507,7 +589,11 @@ fn video_memory_lines(
             display_gib(local.map(|s| s.0)),
             display_gib(local.map(|s| s.1)),
         ),
-        format!("DED CAP {} | SHARED {} GiB", display_gib(dedicated), display_gib(shared)),
+        format!(
+            "DED CAP {} | SHARED {} GiB",
+            display_gib(dedicated),
+            display_gib(shared)
+        ),
     ]
 }
 
@@ -534,11 +620,64 @@ fn frametime_color(ms: f32) -> [u8; 3] {
 }
 
 fn trunc(s: &str, max: usize) -> String {
-    if s.len() <= max { s.to_owned() } else { s[..max].to_owned() }
+    if s.len() <= max {
+        s.to_owned()
+    } else {
+        s[..max].to_owned()
+    }
 }
 
-/// Paints the full colour HUD canvas.
+/// Paints the selected HUD canvas: compact by default, full on request.
 fn paint_hud(s: &Snapshot) -> Canvas {
+    if compact() {
+        paint_hud_compact(s)
+    } else {
+        paint_hud_full(s)
+    }
+}
+
+/// Small corner readout. No graph and no per-core bars: the useful numbers
+/// stay, the upload buffer shrinks from 540x354 to 320x176 logical pixels.
+fn paint_hud_compact(s: &Snapshot) -> Canvas {
+    let (w, h) = (COMPACT_W, COMPACT_H);
+    let mut c = Canvas::new(w, h, BG);
+    c.border(0, 0, w, h, BORDER);
+
+    let fps_str = format!("{:.0} FPS", s.fps.round());
+    c.text(10, 8, 3, fps_color(s.fps), &fps_str);
+    let badge = format!("{:.1} FPS", s.fps);
+    c.text(w - 10 - badge.len() as u32 * 12, 14, 2, MUTED, &badge);
+
+    let row = format!("{}X{} {}D {:.0}MS", s.width, s.height, s.draws, s.gpu_ms);
+    c.text(10, 38, 2, WHITE, &trunc(&row, 24));
+    let row = format!(
+        "FRAME {:.0} SUB {:.0} 1% {:.0}",
+        s.frame_ms, s.submit_ms, s.low1_fps
+    );
+    c.text(10, 60, 2, MUTED, &trunc(&row, 24));
+
+    let local = s.vram_local.map(|(used, _)| gib(used)).unwrap_or(0.0);
+    let budget = s.vram_local.map(|(_, cap)| gib(cap)).unwrap_or(0.0);
+    let row = format!("GPU {:.0}% VRAM {:.1}/{:.1}", s.gpu_pct, local, budget);
+    c.text(10, 82, 2, LABEL, &trunc(&row, 24));
+
+    let row = format!(
+        "RAM {:.1}/{:.1} CMT {:.1}",
+        s.sys_ram_used_gb, s.sys_ram_total_gb, s.sys_commit_gb
+    );
+    c.text(10, 104, 2, WHITE, &trunc(&row, 24));
+    let row = format!("CMT {:.1}G DROP {}", s.proc_ram_gb, s.dropped);
+    c.text(10, 126, 2, MUTED, &trunc(&row, 24));
+    let row = format!(
+        "RT {:.1} TX {:.1} BF {:.1} BV {:.1}",
+        s.vram_rt_gb, s.vram_tex_gb, s.vram_buf_gb, s.vram_bvh_gb
+    );
+    c.text(10, 148, 2, LABEL, &trunc(&row, 24));
+    c
+}
+
+/// Paints the full colour HUD canvas (`VICTORY_PANEL_FULL=1`).
+fn paint_hud_full(s: &Snapshot) -> Canvas {
     let mut c = Canvas::new(BASE_W, BASE_H, BG);
     c.border(0, 0, BASE_W, BASE_H, BORDER);
 
@@ -550,7 +689,10 @@ fn paint_hud(s: &Snapshot) -> Canvas {
     c.text(BASE_W - 14 - badge.len() as u32 * 12, 24, 2, MUTED, &badge);
 
     // 2. Resolution | draws | GPU ms.
-    let row2 = format!("{}X{} | {} DRAWS | GPU {:.1}MS", s.width, s.height, s.draws, s.gpu_ms);
+    let row2 = format!(
+        "{}X{} | {} DRAWS | GPU {:.1}MS",
+        s.width, s.height, s.draws, s.gpu_ms
+    );
     c.text_sep(14, 48, 2, WHITE, &trunc(&row2, 43));
 
     // 3. Frame | submit | 1% low | max.
@@ -566,15 +708,32 @@ fn paint_hud(s: &Snapshot) -> Canvas {
     c.border(gx, gy, gw, gh, BORDER);
 
     // Scale graph ceiling dynamically (min 100 ms, up to 200 ms if spikes exist).
-    let peak = s.history_ms.iter().copied().fold(100.0f32, f32::max).min(220.0);
-    let max_scale = if peak > 140.0 { 200.0 } else if peak > 90.0 { 133.0 } else { 100.0 };
+    let peak = s
+        .history_ms
+        .iter()
+        .copied()
+        .fold(100.0f32, f32::max)
+        .min(220.0);
+    let max_scale = if peak > 140.0 {
+        200.0
+    } else if peak > 90.0 {
+        133.0
+    } else {
+        100.0
+    };
 
     // Reference lines at 33 ms (30 FPS) and 66 ms (15 FPS).
     for &ref_ms in &[33.3f32, 66.7f32] {
         if ref_ms < max_scale {
             let ly = gy + gh - 2 - ((ref_ms / max_scale) * (gh - 4) as f32) as u32;
             c.rect(gx + 1, ly, gw - 2, 1, GRAPH_GRID);
-            c.text(gx + 4, ly.saturating_sub(8), 1, MUTED, &format!("{:.0}", ref_ms));
+            c.text(
+                gx + 4,
+                ly.saturating_sub(8),
+                1,
+                MUTED,
+                &format!("{:.0}", ref_ms),
+            );
         }
     }
 
@@ -603,28 +762,46 @@ fn paint_hud(s: &Snapshot) -> Canvas {
 
     // GPU
     c.text(14, 176, 2, LABEL, "GPU");
-    let gpu_line = format!("{} {}%", trunc(&s.gpu_name, max_chars.saturating_sub(5)), s.gpu_pct);
+    let gpu_line = format!(
+        "{} {}%",
+        trunc(&s.gpu_name, max_chars.saturating_sub(5)),
+        s.gpu_pct
+    );
     c.text(val_x, 176, 2, WHITE, &trunc(&gpu_line, max_chars));
 
     // VRAM
     c.text(14, 196, 2, LABEL, "VRAM");
-    let near_budget = s.vram_local.is_some_and(|(used, budget)| {
-        budget != 0 && used as f64 / budget as f64 >= 0.92
-    });
+    let near_budget = s
+        .vram_local
+        .is_some_and(|(used, budget)| budget != 0 && used as f64 / budget as f64 >= 0.92);
     let [local, capacity] = video_memory_lines(s.vram_local, s.vram_dedicated, s.vram_shared);
-    c.text_sep(val_x, 196, 2, if near_budget { ORANGE } else { WHITE }, &local);
+    c.text_sep(
+        val_x,
+        196,
+        2,
+        if near_budget { ORANGE } else { WHITE },
+        &local,
+    );
     c.text_sep(val_x, 216, 2, WHITE, &capacity);
 
     // VRAM breakdown (Render Targets | Textures/Pool | Card Buffers | BVH Arenas | Other/Driver)
     let vram_detail = format!(
         "RT {:.1} | TX {:.1} | BF {:.1} | BV {:.1} | O {}",
-        s.vram_rt_gb, s.vram_tex_gb, s.vram_buf_gb, s.vram_bvh_gb, display_gib(s.vram_other)
+        s.vram_rt_gb,
+        s.vram_tex_gb,
+        s.vram_buf_gb,
+        s.vram_bvh_gb,
+        display_gib(s.vram_other)
     );
     c.text_sep(14, 236, 2, MUTED, &trunc(&vram_detail, 43));
 
     // CPU + per-core bars
     c.text(14, 256, 2, LABEL, "CPU");
-    let cpu_line = format!("{} {:.0}%", trunc(&s.cpu_name, max_chars.saturating_sub(5)), s.cpu_pct);
+    let cpu_line = format!(
+        "{} {:.0}%",
+        trunc(&s.cpu_name, max_chars.saturating_sub(5)),
+        s.cpu_pct
+    );
     c.text(val_x, 256, 2, WHITE, &trunc(&cpu_line, max_chars));
 
     let cores = s.cores_pct.len().clamp(1, 32);
@@ -639,7 +816,11 @@ fn paint_hud(s: &Snapshot) -> Canvas {
         let fh = ((pct / 100.0) * bar_h as f32).round() as u32;
         if fh > 0 {
             let fh = fh.min(bar_h);
-            let col = if pct >= 85.0 { BAR_FILL_HI } else { BAR_FILL_LO };
+            let col = if pct >= 85.0 {
+                BAR_FILL_HI
+            } else {
+                BAR_FILL_LO
+            };
             c.rect(bx, bar_y + bar_h - fh, cw, fh, col);
         }
     }
@@ -660,18 +841,193 @@ fn paint_hud(s: &Snapshot) -> Canvas {
     c
 }
 
+/// One triangle over the box, sampling the HUD texture. The pixel shader
+/// returns the encoded alpha; the pipeline blends it with the back buffer.
+const HUD_SOURCE: &str = r#"
+#define RS "DescriptorTable(SRV(t0, numDescriptors=1), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
+Texture2D<float4> hud : register(t0);
+SamplerState smooth_ : register(s0);
+struct V { float4 at : SV_Position; float2 uv : TEXCOORD0; };
+[RootSignature(RS)]
+V vs(uint id : SV_VertexID) {
+    V v;
+    v.uv = float2((id << 1) & 2, id & 2);
+    v.at = float4(v.uv * float2(2, -2) + float2(-1, 1), 0, 1);
+    return v;
+}
+[RootSignature(RS)]
+float4 ps(V v) : SV_Target { return hud.SampleLevel(smooth_, v.uv, 0); }
+"#;
+
+fn compile_hud(entry: PCSTR, target: PCSTR) -> Option<ID3DBlob> {
+    let mut code: Option<ID3DBlob> = None;
+    // SAFETY: the source and names live through the call; the out pointer is ours.
+    unsafe {
+        D3DCompile(
+            HUD_SOURCE.as_ptr().cast(),
+            HUD_SOURCE.len(),
+            s!("hud"),
+            None,
+            None,
+            entry,
+            target,
+            0,
+            0,
+            &mut code,
+            None,
+        )
+        .ok()?;
+    }
+    code
+}
+
+/// Opaque copy-only blit, the old path and the fallback.
+struct CopySurface {
+    card: ID3D12Resource,
+}
+
+/// Alpha-blended path: a texture the pixel shader samples, with its own SRV
+/// and pipeline. Created together so a failure can fall back in one step.
+struct BlendSurface {
+    card: ID3D12Resource,
+    srv: ID3D12DescriptorHeap,
+    root: ID3D12RootSignature,
+    pso: ID3D12PipelineState,
+}
+
+impl BlendSurface {
+    fn new(host: &Host, format: DXGI_FORMAT, width: u32, height: u32) -> Option<Self> {
+        let vs = compile_hud(s!("vs"), s!("vs_5_1"))?;
+        let ps = compile_hud(s!("ps"), s!("ps_5_1"))?;
+        let bytes = |b: &ID3DBlob| unsafe {
+            std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize())
+        };
+        let code = |b: &ID3DBlob| unsafe {
+            D3D12_SHADER_BYTECODE {
+                pShaderBytecode: b.GetBufferPointer(),
+                BytecodeLength: b.GetBufferSize(),
+            }
+        };
+        // SAFETY: the blobs' bytes, descriptors and root signature stay alive
+        // with the surface; all calls are plain D3D12 object creation.
+        unsafe {
+            let root = host.device.CreateRootSignature(0, bytes(&vs)).ok()?;
+            let mut blend = D3D12_BLEND_DESC::default();
+            blend.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
+                BlendEnable: true.into(),
+                SrcBlend: D3D12_BLEND_SRC_ALPHA,
+                DestBlend: D3D12_BLEND_INV_SRC_ALPHA,
+                BlendOp: D3D12_BLEND_OP_ADD,
+                SrcBlendAlpha: D3D12_BLEND_ONE,
+                DestBlendAlpha: D3D12_BLEND_INV_SRC_ALPHA,
+                BlendOpAlpha: D3D12_BLEND_OP_ADD,
+                RenderTargetWriteMask: 0xf,
+                ..Default::default()
+            };
+            let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                VS: code(&vs),
+                PS: code(&ps),
+                BlendState: blend,
+                SampleMask: u32::MAX,
+                RasterizerState: D3D12_RASTERIZER_DESC {
+                    FillMode: D3D12_FILL_MODE_SOLID,
+                    CullMode: D3D12_CULL_MODE_NONE,
+                    ..Default::default()
+                },
+                PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                NumRenderTargets: 1,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                ..Default::default()
+            };
+            desc.RTVFormats[0] = format;
+            let pso = host.device.CreateGraphicsPipelineState(&desc).ok()?;
+
+            let heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_DEFAULT,
+                ..Default::default()
+            };
+            let tex = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Format: format,
+                Width: u64::from(width),
+                Height: height,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                ..Default::default()
+            };
+            let mut card: Option<ID3D12Resource> = None;
+            host.device
+                .CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &tex,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut card,
+                )
+                .ok()?;
+            let card = card?;
+            let srv: ID3D12DescriptorHeap = host
+                .device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 1,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .ok()?;
+            let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: format,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_SRV {
+                        MipLevels: 1,
+                        ..Default::default()
+                    },
+                },
+            };
+            host.device.CreateShaderResourceView(
+                Some(&card),
+                Some(&view),
+                srv.GetCPUDescriptorHandleForHeapStart(),
+            );
+            Some(Self {
+                card,
+                srv,
+                root,
+                pso,
+            })
+        }
+    }
+}
+
+enum Surface {
+    Copy(CopySurface),
+    Blend(BlendSurface),
+}
+
 /// The buffers of a box that size and format.
 struct Buffers {
     format: DXGI_FORMAT,
     scale: u32,
     pitch: u32,
     uploads: Vec<(ID3D12Resource, *mut u8)>,
-    card: ID3D12Resource,
+    surface: Surface,
     /// The upload written last.
     turn: usize,
-    /// It is not in the card's buffer yet.
+    /// It is not in the card's surface yet.
     fresh: bool,
-    /// `card` has already been copied into once and now sits in `COPY_SOURCE`.
+    /// `card` has already been copied into once and now sits in its read state.
     uploaded: bool,
 }
 
@@ -683,36 +1039,74 @@ impl Buffers {
         let (width, height) = size(scale);
         let pitch = (width * bpp(format)? as u32).next_multiple_of(256);
         let bytes = u64::from(pitch) * u64::from(height);
-        let uploads = (0..UPLOADS).map(|_| host.upload_buffer(bytes)).collect::<Option<Vec<_>>>()?;
+        let uploads = (0..UPLOADS)
+            .map(|_| host.upload_buffer(bytes))
+            .collect::<Option<Vec<_>>>()?;
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_DEFAULT,
             ..Default::default()
         };
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: bytes,
-            Height: 1,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            ..Default::default()
+        let make_copy = || -> Option<ID3D12Resource> {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: bytes,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut card: Option<ID3D12Resource> = None;
+            // SAFETY: plain creation of a buffer.
+            unsafe {
+                host.device
+                    .CreateCommittedResource(
+                        &heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        D3D12_RESOURCE_STATE_COMMON,
+                        None,
+                        &mut card,
+                    )
+                    .ok()?;
+            }
+            card
         };
-        let mut card: Option<ID3D12Resource> = None;
-        // SAFETY: plain creation of a buffer.
-        unsafe {
-            host.device
-                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut card)
-                .ok()?;
-        }
-        Some(Buffers { format, scale, pitch, uploads, card: card?, turn: 0, fresh: false, uploaded: false })
+        let surface = if blend() {
+            match BlendSurface::new(host, format, width, height) {
+                Some(blend) => Surface::Blend(blend),
+                None => Surface::Copy(CopySurface { card: make_copy()? }),
+            }
+        } else {
+            Surface::Copy(CopySurface { card: make_copy()? })
+        };
+        Some(Buffers {
+            format,
+            scale,
+            pitch,
+            uploads,
+            surface,
+            turn: 0,
+            fresh: false,
+            uploaded: false,
+        })
     }
 
     fn write(&mut self, snap: &Snapshot) {
         let picture = paint_hud(snap).pack(self.scale, self.format, self.pitch as usize);
         self.turn = (self.turn + 1) % UPLOADS;
         // SAFETY: a mapped upload buffer of the picture's size, which the card read a second or more ago.
-        unsafe { std::ptr::copy_nonoverlapping(picture.as_ptr(), self.uploads[self.turn].1, picture.len()) };
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                picture.as_ptr(),
+                self.uploads[self.turn].1,
+                picture.len(),
+            )
+        };
         self.fresh = true;
     }
 }
@@ -878,14 +1272,20 @@ impl Panel {
         #[cfg(feature = "diagnostics")]
         let _ours = crate::replay::record::unrecorded();
         let scale = scale(height);
-        if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
+        if self
+            .buffers
+            .as_ref()
+            .is_none_or(|b| (b.format, b.scale) != (format, scale))
+        {
             // (What the card may still read stays: a picture's size changes once or twice in a run.)
             std::mem::forget(self.buffers.take());
             self.buffers = Buffers::new(host, format, scale);
             self.failed = self.buffers.is_none();
             self.changed = true;
         }
-        let Some(buffers) = &mut self.buffers else { return };
+        let Some(buffers) = &mut self.buffers else {
+            return;
+        };
         if std::mem::take(&mut self.changed) {
             buffers.write(snap);
         }
@@ -893,52 +1293,136 @@ impl Panel {
         let list = &list.list;
         // SAFETY: an open list and live resources; the box lies within both.
         unsafe {
-            if std::mem::take(&mut buffers.fresh) {
-                if buffers.uploaded {
+            match &buffers.surface {
+                Surface::Copy(copy) => {
+                    if std::mem::take(&mut buffers.fresh) {
+                        if buffers.uploaded {
+                            list.ResourceBarrier(&[transition(
+                                &copy.card,
+                                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                D3D12_RESOURCE_STATE_COPY_DEST,
+                            )]);
+                        }
+                        list.CopyResource(&copy.card, &buffers.uploads[buffers.turn].0);
+                        list.ResourceBarrier(&[transition(
+                            &copy.card,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        )]);
+                        buffers.uploaded = true;
+                    }
+                    let from = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(&copy.card),
+                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                            PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                                Offset: 0,
+                                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                    Format: format,
+                                    Width: w,
+                                    Height: h,
+                                    Depth: 1,
+                                    RowPitch: buffers.pitch,
+                                },
+                            },
+                        },
+                    };
+                    let to = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(back),
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                            SubresourceIndex: 0,
+                        },
+                    };
+                    let part = D3D12_BOX {
+                        left: 0,
+                        top: 0,
+                        front: 0,
+                        right: w.min(width),
+                        bottom: h.min(height),
+                        back: 1,
+                    };
+                    list.CopyTextureRegion(&to, 0, 0, 0, &from, Some(&part));
+                }
+                Surface::Blend(blend) => {
+                    if std::mem::take(&mut buffers.fresh) {
+                        if buffers.uploaded {
+                            list.ResourceBarrier(&[transition(
+                                &blend.card,
+                                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                                D3D12_RESOURCE_STATE_COPY_DEST,
+                            )]);
+                        }
+                        let from = D3D12_TEXTURE_COPY_LOCATION {
+                            pResource: std::mem::transmute_copy(&buffers.uploads[buffers.turn].0),
+                            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                                    Offset: 0,
+                                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                        Format: format,
+                                        Width: w,
+                                        Height: h,
+                                        Depth: 1,
+                                        RowPitch: buffers.pitch,
+                                    },
+                                },
+                            },
+                        };
+                        let to = D3D12_TEXTURE_COPY_LOCATION {
+                            pResource: std::mem::transmute_copy(&blend.card),
+                            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                                SubresourceIndex: 0,
+                            },
+                        };
+                        list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                        list.ResourceBarrier(&[transition(
+                            &blend.card,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                        )]);
+                        buffers.uploaded = true;
+                    }
+                    // `back` comes here as COPY_DEST and must go back to it
+                    // for the presenter's own barrier to PRESENT.
                     list.ResourceBarrier(&[transition(
-                        &buffers.card,
-                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        back,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    )]);
+                    let rtv = host.rtv(Some(back), None);
+                    list.OMSetRenderTargets(1, Some(&rtv), false, None);
+                    list.SetDescriptorHeaps(&[Some(blend.srv.clone())]);
+                    list.SetGraphicsRootSignature(&blend.root);
+                    list.SetPipelineState(&blend.pso);
+                    list.SetGraphicsRootDescriptorTable(
+                        0,
+                        blend.srv.GetGPUDescriptorHandleForHeapStart(),
+                    );
+                    list.IASetPrimitiveTopology(
+                        windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+                    );
+                    list.RSSetViewports(&[D3D12_VIEWPORT {
+                        Width: w as f32,
+                        Height: h as f32,
+                        MaxDepth: 1.0,
+                        ..Default::default()
+                    }]);
+                    list.RSSetScissorRects(&[windows::Win32::Foundation::RECT {
+                        left: 0,
+                        top: 0,
+                        right: w as i32,
+                        bottom: h as i32,
+                    }]);
+                    list.DrawInstanced(3, 1, 0, 0);
+                    list.ResourceBarrier(&[transition(
+                        back,
+                        D3D12_RESOURCE_STATE_RENDER_TARGET,
                         D3D12_RESOURCE_STATE_COPY_DEST,
                     )]);
                 }
-                list.CopyResource(&buffers.card, &buffers.uploads[buffers.turn].0);
-                list.ResourceBarrier(&[transition(
-                    &buffers.card,
-                    D3D12_RESOURCE_STATE_COPY_DEST,
-                    D3D12_RESOURCE_STATE_COPY_SOURCE,
-                )]);
-                buffers.uploaded = true;
             }
-            let from = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::transmute_copy(&buffers.card),
-                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                        Offset: 0,
-                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                            Format: format,
-                            Width: w,
-                            Height: h,
-                            Depth: 1,
-                            RowPitch: buffers.pitch,
-                        },
-                    },
-                },
-            };
-            let to = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::transmute_copy(back),
-                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
-            };
-            let part = D3D12_BOX {
-                left: 0,
-                top: 0,
-                front: 0,
-                right: w.min(width),
-                bottom: h.min(height),
-                back: 1,
-            };
-            list.CopyTextureRegion(&to, 0, 0, 0, &from, Some(&part));
         }
         self.cost += began.elapsed();
     }
@@ -964,7 +1448,10 @@ mod tests {
     /// Every character the HUD uses has its own picture, and no two look alike.
     #[test]
     fn characters_differ() {
-        let used: Vec<u8> = (b'0'..=b'9').chain(b'A'..=b'Z').chain(*b"./-|%: ").collect();
+        let used: Vec<u8> = (b'0'..=b'9')
+            .chain(b'A'..=b'Z')
+            .chain(*b"./-|%: ")
+            .collect();
         for (i, a) in used.iter().enumerate() {
             assert_ne!(glyph(*a), glyph(b'#'), "{} has a picture", *a as char);
             assert!(glyph(*a).iter().all(|row| row >> GLYPH.0 == 0));
@@ -977,9 +1464,19 @@ mod tests {
     #[test]
     fn video_memory_keeps_budget_capacity_and_usage_distinct() {
         let lines = video_memory_lines(Some((17 << 30, 16 << 30)), Some(24 << 30), Some(1 << 29));
-        assert_eq!(lines, ["LOCAL 17.0 | BUDGET 16.0 GiB", "DED CAP 24.0 | SHARED 0.5 GiB"]);
+        assert_eq!(
+            lines,
+            [
+                "LOCAL 17.0 | BUDGET 16.0 GiB",
+                "DED CAP 24.0 | SHARED 0.5 GiB"
+            ]
+        );
         let width = (BASE_W - 104 - 10) / 12;
-        let large = video_memory_lines(Some((512 << 30, 256 << 30)), Some(768 << 30), Some(128 << 30));
+        let large = video_memory_lines(
+            Some((512 << 30, 256 << 30)),
+            Some(768 << 30),
+            Some(128 << 30),
+        );
         for line in large {
             assert!(line.len() <= width as usize, "{line}");
         }
@@ -995,6 +1492,16 @@ mod tests {
             video_memory_lines(Some((0, 1 << 30)), None, None),
             ["LOCAL 0.0 | BUDGET 1.0 GiB", "DED CAP N/A | SHARED N/A GiB"],
         );
+    }
+
+    #[test]
+    fn compact_layout_is_smaller_and_translucent() {
+        assert!(COMPACT_W < BASE_W && COMPACT_H < BASE_H);
+        assert!(alpha(BG) < 0xff);
+        assert_eq!(alpha(WHITE), 0xff);
+        let mut pixel = [0u8; 4];
+        encode(DXGI_FORMAT_R8G8B8A8_UNORM, BG, &mut pixel);
+        assert_eq!(pixel[3], 0x59);
     }
 
     #[test]

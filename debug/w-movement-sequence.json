@@ -1,0 +1,39 @@
+{
+    "time":  "2026-11-27 18:01:06",
+    "window":  "Americas | VIctory 1 fps 1764.7 ms/frame 3527 draws/frame",
+    "foreground_is_game":  true,
+    "frame_ms":  1764.7,
+    "interval_ms":  883,
+    "samples_per_phase":  8,
+    "phase_ms":  7064,
+    "get_async_key_state_w":  "0x8000",
+    "get_async_key_state_after_release":  "0x0000",
+    "crop":  "x=400 y=160 w=800 h=480 step=4",
+    "title_before_w":  "Americas | VIctory 1 fps 708.5 ms/frame 3725 draws/frame",
+    "title_during_w":  "Americas | VIctory 1 fps 791.2 ms/frame 3952 draws/frame",
+    "title_after_w":  "Americas | VIctory 1 fps 791.2 ms/frame 3952 draws/frame",
+    "idle_before":  {
+                        "pct_mean":  12.45,
+                        "endpoint_pct":  27.52,
+                        "endpoint_rgb":  16.03,
+                        "rgb_mean":  9.57
+                    },
+    "w_held":  {
+                   "pct_mean":  3.8,
+                   "endpoint_pct":  11.1,
+                   "endpoint_rgb":  9.45,
+                   "rgb_mean":  3.25
+               },
+    "idle_after":  {
+                       "pct_mean":  0,
+                       "endpoint_pct":  0,
+                       "endpoint_rgb":  0,
+                       "rgb_mean":  0
+                   },
+    "w_movement_proven":  false,
+    "images":  [
+                   "C:\\Users\\akosszantho\\Projects\\VIctory-7900XTX\\debug\\wseq-idle-before-00.png",
+                   "C:\\Users\\akosszantho\\Projects\\VIctory-7900XTX\\debug\\wseq-w-held-07.png",
+                   "C:\\Users\\akosszantho\\Projects\\VIctory-7900XTX\\debug\\wseq-idle-after-07.png"
+               ]
+}

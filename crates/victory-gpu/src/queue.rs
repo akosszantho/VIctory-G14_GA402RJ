@@ -1277,6 +1277,9 @@ const fn newer_slot(slot: usize) -> usize {
     if slot >= 14 { slot + 2 } else { slot }
 }
 
+extern "system" fn suspend(_: This) {}
+extern "system" fn resume(_: This) {}
+
 const fn queue_table(newer: bool) -> [*const (); 36] {
     let mut f = object::d3d12_object(object::missing_table::<QUEUE, 36>());
     let mut i = 0;
@@ -1284,6 +1287,11 @@ const fn queue_table(newer: bool) -> [*const (); 36] {
         let (slot, method) = METHODS[i];
         f[if newer { newer_slot(slot) } else { slot }] = method;
         i += 1;
+    }
+    if newer {
+        // Xbox-only queue controls inferred from title calls; no-op on PC.
+        f[0xb8 / 8] = suspend as *const ();
+        f[0xc0 / 8] = resume as *const ();
     }
     f
 }

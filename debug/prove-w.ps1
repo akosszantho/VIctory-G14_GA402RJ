@@ -19,6 +19,9 @@ public class WProof {
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] public static extern void SwitchToThisWindow(IntPtr h, bool altTab);
+  [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr h);
+  [DllImport("user32.dll")] public static extern IntPtr SetActiveWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
   [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
   [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint attachTo, uint attachFrom, bool attach);
   [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
@@ -59,28 +62,35 @@ $r = New-Object WProof+RECT
 [void][WProof]::GetWindowRect($script:gameHwnd, [ref]$r)
 $w = $r.Right - $r.Left; $h = $r.Bottom - $r.Top
 "window hwnd=$($script:gameHwnd) rect=$($r.Left),$($r.Top) ${w}x${h}"
-[void][WProof]::ShowWindow($script:gameHwnd, 9)   # SW_RESTORE
-# Windows refuses a plain SetForegroundWindow from a background process. An
-# Alt press opens the focus-change window, and AttachThreadInput is the
-# fallback for desktop-attaching shells.
-[WProof]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero)  # VK_MENU down
-[void][WProof]::SetForegroundWindow($script:gameHwnd)
-[void][WProof]::SwitchToThisWindow($script:gameHwnd, $true)
-[WProof]::keybd_event(0x12, 0, [WProof]::KEYUP, [UIntPtr]::Zero)
-Start-Sleep -Milliseconds 300
-if ([WProof]::GetForegroundWindow() -ne $script:gameHwnd) {
-  [uint32]$fgPid = 0
-  $fg = [WProof]::GetForegroundWindow()
-  [void][WProof]::GetWindowThreadProcessId($fg, [ref]$fgPid)
-  $gameThread = [WProof]::GetWindowThreadProcessId($script:gameHwnd, [ref]$fgPid)
-  $myThread = [WProof]::GetCurrentThreadId()
-  $fgThread = [WProof]::GetWindowThreadProcessId($fg, [ref]$fgPid)
-  [void][WProof]::AttachThreadInput($myThread, $fgThread, $true)
+# Windows refuses a plain SetForegroundWindow from a background process. Alt
+# opens the focus-change window; AttachThreadInput and a brief topmost flip are
+# the fallbacks for desktop-attaching shells.
+$focusOk = $false
+for ($try = 1; $try -le 6 -and -not $focusOk; $try++) {
+  [void][WProof]::ShowWindow($script:gameHwnd, 9)   # SW_RESTORE
+  [WProof]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero)  # VK_MENU down
+  [void][WProof]::BringWindowToTop($script:gameHwnd)
   [void][WProof]::SetForegroundWindow($script:gameHwnd)
-  [void][WProof]::AttachThreadInput($myThread, $fgThread, $false)
-  Start-Sleep -Milliseconds 300
+  [void][WProof]::SwitchToThisWindow($script:gameHwnd, $true)
+  [WProof]::keybd_event(0x12, 0, [WProof]::KEYUP, [UIntPtr]::Zero)
+  if ([WProof]::GetForegroundWindow() -ne $script:gameHwnd) {
+    [uint32]$fgPid = 0
+    $fg = [WProof]::GetForegroundWindow()
+    $myThread = [WProof]::GetCurrentThreadId()
+    $fgThread = [WProof]::GetWindowThreadProcessId($fg, [ref]$fgPid)
+    $gameThread = [WProof]::GetWindowThreadProcessId($script:gameHwnd, [ref]$fgPid)
+    [void][WProof]::AttachThreadInput($myThread, $fgThread, $true)
+    [void][WProof]::AttachThreadInput($myThread, $gameThread, $true)
+    [void][WProof]::SetForegroundWindow($script:gameHwnd)
+    [void][WProof]::SetActiveWindow($script:gameHwnd)
+    [void][WProof]::SetWindowPos($script:gameHwnd, [IntPtr](-1), 0, 0, 0, 0, 0x43)
+    [void][WProof]::SetWindowPos($script:gameHwnd, [IntPtr](-2), 0, 0, 0, 0, 0x43)
+    [void][WProof]::AttachThreadInput($myThread, $fgThread, $false)
+    [void][WProof]::AttachThreadInput($myThread, $gameThread, $false)
+  }
+  Start-Sleep -Milliseconds 400
+  $focusOk = ([WProof]::GetForegroundWindow() -eq $script:gameHwnd)
 }
-$focusOk = ([WProof]::GetForegroundWindow() -eq $script:gameHwnd)
 "foreground_is_game=$focusOk"
 if (-not $focusOk) { throw 'The game is not the foreground window; W would be ignored.' }
 
@@ -122,16 +132,23 @@ if ($PressEnter) {
 }
 
 $titleBefore = Title
+# Under memory pressure one frame can take seconds. Waiting fixed 0.9-1.4 s
+# compares the same frame three times, which proves nothing.
+$frameMs = 500.0
+if ($titleBefore -match '([\d,\.]+) ms/frame') { $frameMs = [double]($Matches[1] -replace ',', '.') }
+$settleMs = [int][math]::Min(30000, [math]::Max(900, [math]::Ceiling($frameMs * 1.5)))
+$holdMs = [int][math]::Min(30000, [math]::Max(1400, [math]::Ceiling($frameMs * 2)))
+"frame_ms=$frameMs settle_ms=$settleMs hold_ms=$holdMs"
 $p1 = Shot 'game-before-1.png'
-Start-Sleep -Milliseconds 900
+Start-Sleep -Milliseconds $settleMs
 $p2 = Shot 'game-before-2.png'
 $titleBeforeW = Title
 
 # Real physical W press: the game reads GetAsyncKeyState(VK_W) while focused.
 [WProof]::keybd_event(0x57, 0, 0, [UIntPtr]::Zero)
-Start-Sleep -Milliseconds 1400
+Start-Sleep -Milliseconds $holdMs
 [WProof]::keybd_event(0x57, 0, [WProof]::KEYUP, [UIntPtr]::Zero)
-Start-Sleep -Milliseconds 300
+Start-Sleep -Milliseconds $settleMs
 $p3 = Shot 'game-after-w.png'
 $titleAfter = Title
 
@@ -151,6 +168,9 @@ $result = [ordered]@{
   title_before_w = $titleBeforeW
   title_after_w = $titleAfter
   crop = "x=$($crop[0]) y=$($crop[1]) w=$($crop[2]) h=$($crop[3]) step=$($crop[4])"
+  frame_ms = $frameMs
+  settle_ms = $settleMs
+  hold_ms = $holdMs
   samples = $noise[1]
   control_changed_pct = $noisePct
   control_mean_rgb_delta = $noiseMean

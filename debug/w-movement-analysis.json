@@ -1,0 +1,29 @@
+{
+    "time":  "2026-11-27 18:01:08",
+    "excluded_first_frames_per_phase":  2,
+    "crop":  "x=400 y=160 w=800 h=480 step=4",
+    "idle_before":  {
+                        "frames":  18,
+                        "pct_mean":  16.53,
+                        "rgb_mean":  14.42,
+                        "endpoint_pct":  22.57,
+                        "endpoint_rgb":  36.3
+                    },
+    "w_held":  {
+                   "frames":  18,
+                   "pct_mean":  3.76,
+                   "rgb_mean":  4.21,
+                   "endpoint_pct":  28.17,
+                   "endpoint_rgb":  46.34
+               },
+    "idle_after":  {
+                       "frames":  18,
+                       "pct_mean":  4.29,
+                       "rgb_mean":  4.35,
+                       "endpoint_pct":  52.75,
+                       "endpoint_rgb":  50.37
+                   },
+    "control_rgb_mean":  14.42,
+    "control_pct_mean":  16.53,
+    "w_movement_proven":  false
+}
