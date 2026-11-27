@@ -2946,6 +2946,145 @@ pub(crate) fn window_use() -> [u64; 8] {
     out
 }
 
+#[cfg(feature = "diagnostics")]
+fn window_attribution_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_WINDOW_ATTRIBUTION"))
+}
+
+#[cfg(feature = "diagnostics")]
+#[derive(Clone, Copy)]
+struct WindowAttrSample {
+    start: u64,
+    len: u64,
+    copied: u64,
+    strong: u32,
+    refs: u32,
+    unsized_asks: u64,
+    age_ms: u64,
+    age_frames: u64,
+    held: bool,
+    slot: bool,
+    no_len: bool,
+    idle: bool,
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn log_window_attribution() {
+    if !window_attribution_on() {
+        return;
+    }
+    const TOP_N: usize = 12;
+    let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+    let now = crate::host::moment();
+    let (samples, grid, tails_on) = {
+        let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        let mut samples = Vec::with_capacity(loose.len());
+        for s in loose.values() {
+            let copied = {
+                let copied = s.copied.lock().unwrap_or_else(|e| e.into_inner());
+                let pages = copied.iter().filter(|&&at| at != 0).count() as u64;
+                (pages * PAGE as u64).min(s.len)
+            };
+            let strong = Arc::strong_count(s) as u32;
+            let refs = crate::host::references(&s.buffer);
+            let unsized_asks = s.unsized_asks.load(Ordering::Relaxed);
+            let used = s.used.load(Ordering::Relaxed);
+            let age_frames = (now >> 32).saturating_sub(used >> 32);
+            let age_tenths = (now & 0xffff_ffff).saturating_sub(used & 0xffff_ffff);
+            let age_ms = age_tenths.saturating_mul(100);
+            let held = strong > 1;
+            let slot = refs > 1;
+            let no_len = unsized_asks > 0;
+            let idle = !held && !slot && crate::host::long_ago(used, idle_ms, 4);
+            samples.push(WindowAttrSample {
+                start: s.span().0,
+                len: s.len,
+                copied,
+                strong,
+                refs,
+                unsized_asks,
+                age_ms,
+                age_frames,
+                held,
+                slot,
+                no_len,
+                idle,
+            });
+        }
+        (samples, window(), tails())
+    };
+
+    let mut buckets: std::collections::BTreeMap<(bool, bool, bool, bool), (u64, u64, u64)> =
+        std::collections::BTreeMap::new();
+    let (mut total, mut total_bytes, mut total_copied) = (0u64, 0u64, 0u64);
+    let (mut unsized_windows, mut unsized_bytes, mut unsized_asks_total) = (0u64, 0u64, 0u64);
+    for s in &samples {
+        total += 1;
+        total_bytes += s.len;
+        total_copied += s.copied;
+        if s.no_len {
+            unsized_windows += 1;
+            unsized_bytes += s.len;
+            unsized_asks_total = unsized_asks_total.saturating_add(s.unsized_asks);
+        }
+        let e = buckets.entry((s.held, s.slot, s.no_len, s.idle)).or_insert((0, 0, 0));
+        e.0 += 1;
+        e.1 += s.len;
+        e.2 += s.copied;
+    }
+
+    let mut top = samples;
+    top.sort_unstable_by(|a, b| b.len.cmp(&a.len).then_with(|| b.copied.cmp(&a.copied)));
+    top.truncate(TOP_N);
+
+    let bucket_text = buckets
+        .iter()
+        .map(|(&(held, slot, no_len, idle), &(n, bytes, copied))| {
+            format!(
+                "[held={held} slot={slot} no_len={no_len} idle={idle}] n={n} len={}MiB copied={}MiB",
+                bytes >> 20,
+                copied >> 20
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+
+    let top_text = top
+        .iter()
+        .map(|s| {
+            format!(
+                "{:#x}+{}MiB copied={}MiB strong={} refs={} unsized={} age={}ms/{}f{}{}{}{}",
+                s.start,
+                s.len >> 20,
+                s.copied >> 20,
+                s.strong,
+                s.refs,
+                s.unsized_asks,
+                s.age_ms,
+                s.age_frames,
+                if s.held { " held" } else { "" },
+                if s.slot { " slot" } else { "" },
+                if s.no_len { " no_len" } else { "" },
+                if s.idle { " idle" } else { "" },
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" | ");
+
+    tracing::info!(
+        "window attribution (VICTORY_WINDOW_ATTRIBUTION=1, diagnostics-only, not a sum): total={total} len={}MiB copied={}MiB grid={}KiB tails={} idle_ms={} unsized_windows={unsized_windows} unsized_bytes={}MiB unsized_asks={unsized_asks_total}; buckets: {}; top: {}",
+        total_bytes >> 20,
+        total_copied >> 20,
+        grid >> 10,
+        tails_on,
+        idle_ms,
+        unsized_bytes >> 20,
+        bucket_text,
+        top_text
+    );
+}
+
 /// Optional byte cap for loose title-window copies, in MiB. Unset or `0`
 /// keeps today's sweep. A positive value caps the copies only in the Watch
 /// and High RAM bands; Calm is unchanged.

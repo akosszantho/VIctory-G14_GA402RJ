@@ -1053,6 +1053,8 @@ fn log_memory() {
             category_text(fields)
         );
     }
+    #[cfg(feature = "diagnostics")]
+    crate::shadow::log_window_attribution();
 }
 
 /// Microseconds since the first call.
