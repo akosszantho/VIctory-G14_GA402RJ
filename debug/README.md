@@ -266,9 +266,25 @@ powershell -NoProfile -ExecutionPolicy Bypass -File 'debug\capture-window-series
    `texture_staging_mib=36`. A fresh `--profile diag -p victory --features
    diagnostics` build is needed for real categories; coordinate before building
    and do not use the stale 15:03 diag exe.
-6. Update `PROGRESS.md` and this file with command output and JSON paths.
+6. **Diag attribution is done** with `gta6_debug`'s fresh diag binary
+   (`target\diag\victory.exe`, 20:17:33, SHA `7E71672F...`; release untouched).
+   Ran `-Build diag -Safe -ThrottleWatchdog` plus the two `-More` switches;
+   PID 1508, Enter 13.31 GiB / 2659 draws
+   (`debug\metrics-diag-attribution-enter.json`), matched window 8/8 samples:
+   PM median 14.01 GiB, WS 0.414, phys avail 2.14, commit avail 0.66,
+   draws 2252, fps 1 (`debug\metrics-diag-attribution-series.json`). Game
+   stopped. The diag profile is DRED-light, so do not compare its PM directly
+   with release A/B; the category lines are the useful result. 16
+   `memory by category` lines appeared. From 20:19:08 to 20:20:17 private
+   went 8130 → 14583 MB while title window copies went 186 → 4414 MB
+   (window pages copied 2 → 1470, held by lists 0 → 2472, without a length
+   0 → 1376). Meanwhile texture pool shrank 1088 → 512 MB and staging pool
+   128 → 64 MB; `texture_staging_mib=23`. `VICTORY_WINDOW_BUDGET_MB=512`
+   comes from `play.ps1:349` (not logged). Held-by-list and length-less copies
+   are still referenced, so **no sweep/pool/decommit change was made**.
+7. Update `PROGRESS.md` and this file with command output and JSON paths.
    Commit/push only stable, built, tested state; clean PNG/log clutter after push.
-7. Server offload: the Hungary machine (Server 2016, integrated GPU only,
+8. Server offload: the Hungary machine (Server 2016, integrated GPU only,
    1000 Mbps + Tailscale, poor local net) cannot run the game or loan RAM over
    the network. Only build/log/git-mirror/artifact offload is practical, and
    only after local RAM/stability is solved.
