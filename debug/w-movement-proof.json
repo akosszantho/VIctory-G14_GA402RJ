@@ -1,0 +1,23 @@
+﻿{
+    "time":  "2026-11-27 15:30:01",
+    "window":  "Americas | VIctory 30 fps 33.4 ms/frame 4 draws/frame",
+    "enter_report":  [
+                         "enter1=Americas | VIctory 30 fps 33.4 ms/frame 8 draws/frame",
+                         "enter2=Americas | VIctory 30 fps 33.3 ms/frame 4 draws/frame",
+                         "enter3=Americas | VIctory 30 fps 33.3 ms/frame 4 draws/frame"
+                     ],
+    "title_before_w":  "Americas | VIctory 30 fps 33.4 ms/frame 4 draws/frame",
+    "title_after_w":  "Americas | VIctory 7 fps 148.9 ms/frame 4 draws/frame",
+    "crop":  "x=400 y=160 w=800 h=480 step=4",
+    "samples":  24000,
+    "control_changed_pct":  71.42,
+    "control_mean_rgb_delta":  112.84,
+    "after_w_changed_pct":  70.24,
+    "after_w_mean_rgb_delta":  98.54,
+    "w_movement_proven":  false,
+    "images":  [
+                   "game-before-1.png",
+                   "game-before-2.png",
+                   "game-after-w.png"
+               ]
+}

@@ -2,7 +2,7 @@
 //! the `dx.op` declarations it calls, its signatures and bound resources,
 //! and the metadata and container that wrap it up (SM 6.6, validator 1.6).
 
-use super::bitcode::{Attr, Md, Module, Ty, V};
+use super::bitcode::{Attr, Bin, Md, Module, Ty, V, pred};
 use super::container::{self, Binding, Psv, SigElement};
 
 /// Where the shader reads its user data: `b0` in this space.
@@ -247,6 +247,9 @@ pub(crate) struct Shader {
     pub root_srvs: Vec<(u8, V)>,
     /// Root UAVs (raw buffers) read or written, likewise.
     pub root_uavs: Vec<(u8, V)>,
+    /// Handles of root views whose raw accesses are kept inside the host
+    /// copy, with the user-data dword holding that copy's last safe offset.
+    pub(crate) limits: Vec<(V, V)>,
     pub flags: u64,
     /// Heap handles made with a non-uniform index.
     pub nonuniform_handles: u32,
@@ -304,6 +307,7 @@ impl Shader {
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
+            limits: Vec::new(),
             flags: 0,
             nonuniform_handles: 0,
             threads: None,
@@ -329,6 +333,84 @@ impl Shader {
 
     /// Calls `dx.op.<name>` (class and overload) with `opcode` and `args`.
     pub fn op(
+        &mut self,
+        block: usize,
+        name: &str,
+        attr: Attr,
+        ret: Ty,
+        opcode: u32,
+        args: &[V],
+    ) -> V {
+        // The byte offset of a raw buffer access: load, store, compare-exchange, atomic.
+        let offset = match opcode {
+            139 | 140 | 68 | 69 | 79 => Some(1),
+            78 => Some(2),
+            _ => None,
+        };
+        if let Some(k) = offset
+            && let None = self.limits.iter().find(|l| l.0 == args[0])
+        {
+            // A raw or typed buffer offset is an unsigned byte count in the
+            // console, but the title computes some from signed data. A
+            // negative one reaches tens of MiB below the host buffer and
+            // removes the device on RDNA2 (page fault 0xffff0268c000). No
+            // host copy is that large, so anything past 1 GiB is wild.
+            let (max, zero) = (self.m.i32(1 << 30), self.m.i32(0));
+            let wild = self.m.cmp(block, pred::IUGT, args[k], max);
+            let mut args = args.to_vec();
+            args[k] = self.m.select(block, wild, zero, args[k]);
+            // A structured raw access carries its byte delta in the next
+            // argument; a wild delta there bypasses the offset clamp.
+            if matches!(opcode, 139 | 140) && args.len() > 2 && !self.m.is_undef(args[2]) {
+                let wild2 = self.m.cmp(block, pred::IUGT, args[2], max);
+                args[2] = self.m.select(block, wild2, zero, args[2]);
+            }
+            return self.op_as_is(block, name, attr, ret, opcode, &args);
+        }
+        if let Some(k) = offset
+            && let Some(&(_, limit)) = self.limits.iter().find(|l| l.0 == args[0])
+        {
+            // The bytes accessed: a load's or store's write mask (an unknown
+            // one counts as four dwords), an atomic's value.
+            let mask = match opcode {
+                139 => args.get(3),
+                140 => args.get(7),
+                _ => None,
+            };
+            let bytes = match mask {
+                Some(&m) => match self.m.int_value(m) {
+                    Some(k @ (1 | 3 | 7)) => 4 * (k.count_ones()),
+                    _ => 16,
+                },
+                None if ret == self.t.i32 => 4,
+                None => 8,
+            };
+            // Through a limited handle (`limit` is 16 to 19 bytes before the
+            // memory's end, or 0 for a shorter copy), an offset where the access is not whole is wild
+            // and goes to `limit`, a 64-bit atomic's to `limit` rounded down to
+            // 8; those before it, the memory's last 16 bytes included, stay.
+            let edge = self.m.i32(16 - bytes);
+            let edge = self.m.bin(block, Bin::Add, limit, edge);
+            let past = self.m.cmp(block, pred::IUGT, args[k], edge);
+            let to = if bytes == 8 && matches!(opcode, 78 | 79) {
+                let eight = self.m.i32(!7);
+                self.m.bin(block, Bin::And, limit, eight)
+            } else {
+                limit
+            };
+            let mut args = args.to_vec();
+            args[k] = self.m.select(block, past, to, args[k]);
+            if matches!(opcode, 139 | 140) && args.len() > 2 && !self.m.is_undef(args[2]) {
+                let (max, zero) = (self.m.i32(1 << 30), self.m.i32(0));
+                let wild2 = self.m.cmp(block, pred::IUGT, args[2], max);
+                args[2] = self.m.select(block, wild2, zero, args[2]);
+            }
+            return self.op_as_is(block, name, attr, ret, opcode, &args);
+        }
+        self.op_as_is(block, name, attr, ret, opcode, args)
+    }
+
+    fn op_as_is(
         &mut self,
         block: usize,
         name: &str,

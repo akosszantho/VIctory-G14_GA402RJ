@@ -1,10 +1,10 @@
-//! Diagnostics: the run's numbers on the picture (`VICTORY_PANEL=1`; off by
-//! default; F3 shows and hides it while our window has the focus): a sleek
-//! dark HUD in the upper left corner with large coloured FPS, live frame-time
-//! graph, GPU/VRAM/RAM stats and per-core CPU bars, so that a screenshot
-//! carries them. Made again twice a second from the counters of the frame-rate
-//! line, memory and textures; a frame itself only copies the box out of a
-//! buffer in the card's memory onto the swap chain's buffer.
+//! Diagnostics: the run's numbers on the picture (on by default;
+//! `VICTORY_PANEL=0` hides it; F3 shows and hides it while our window has the
+//! focus): a sleek dark HUD in the upper left corner with large coloured FPS,
+//! live frame-time graph, GPU/VRAM/RAM stats and per-core CPU bars, so that a
+//! screenshot carries them. Made again twice a second from the counters of
+//! the frame-rate line, memory and textures; a frame itself only copies the
+//! box out of a buffer in the card's memory onto the swap chain's buffer.
 
 use std::collections::VecDeque;
 use std::sync::OnceLock;
@@ -54,8 +54,10 @@ const ORANGE: [u8; 3] = [246, 134, 54];
 const RED: [u8; 3] = [242, 76, 66];
 
 fn asked() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_PANEL"))
+    // On with every launch, so the memory/VRAM/FPS readout is always there;
+    // `VICTORY_PANEL=0` is the way to leave it out. `toggled!` also allows a
+    // diagnostics build to flip it while the title runs.
+    crate::toggled!("VICTORY_PANEL")
 }
 
 /// Whether it is shown now.

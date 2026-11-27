@@ -1781,6 +1781,52 @@ impl HostHeap {
         if let Err(e) = h.fill_null(kind, size) {
             tracing::warn!(error = %e, "host descriptor heap not made null");
         }
+        // The shader clamps every wild view index to `view_heap_limit()`.
+        // That slot was a null 2D texture SRV: a raw buffer load through it
+        // makes the hardware read the texture descriptor as a buffer VA and
+        // page-fault at 0xffff02... on RDNA2. Make the sentinel a null raw
+        // buffer view instead (the twin region already has them).
+        // Decoding the descriptor words is diagnostics-only: `book` is not
+        // compiled into a plain release build, but the sentinel must still be
+        // made a null raw buffer view there.
+        fn decoded_descriptor(bytes: &[u8; 32]) -> String {
+            #[cfg(feature = "diagnostics")]
+            {
+                format!("{:?}", crate::book::decode(bytes))
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            {
+                let _ = bytes;
+                String::new()
+            }
+        }
+        if !h.sampler {
+            let sentinel = victory_shader::emit::view_heap_limit();
+            if sentinel < size {
+                null_buffer_view(h.cpu(sentinel));
+                let dump = |slot: u32| {
+                    // SAFETY: `slot` is inside this shader-visible heap, whose
+                    // CPU descriptors stay mapped while the heap is alive.
+                    let bytes = unsafe {
+                        std::ptr::read_unaligned(h.cpu(slot).ptr as *const [u8; 32])
+                    };
+                    let words: [u32; 8] = std::array::from_fn(|i| u32::from_le_bytes(
+                        bytes[4 * i..4 * i + 4].try_into().unwrap(),
+                    ));
+                    tracing::info!(
+                        slot,
+                        words = format_args!("{words:08x?}"),
+                        decoded = decoded_descriptor(&bytes),
+                        "clamp sentinel descriptor words"
+                    );
+                };
+                if sentinel > 0 {
+                    dump(sentinel - 1);
+                }
+                dump(sentinel);
+                tracing::info!(sentinel, "shader clamp sentinel is a null raw buffer view");
+            }
+        }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap made null");
         Some(h)
     }
@@ -3612,6 +3658,26 @@ fn element_size(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> u64 {
     }
 }
 
+/// The largest address the title gives us is below 1 TiB (its allocations
+/// are around 0xa0_0000_0000). A descriptor word with 0xffff in its high
+/// half decodes to ~281 TiB and removes the RDNA2 device when the GPU tries
+/// to read it (`0xffff02...` page fault). Reject those before they reach a
+/// host descriptor or the shader's address tables.
+pub(crate) fn address_ok(address: u64) -> bool {
+    address < 1u64 << 40
+}
+
+fn wild_address(address: u64, what: &str) -> bool {
+    if address_ok(address) {
+        return false;
+    }
+    static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+        tracing::warn!(address = format_args!("{address:#x}"), what, "wild title address rejected");
+    }
+    true
+}
+
 /// The title memory a buffer shader or unordered access view reads: its
 /// address and length.
 pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
@@ -3620,16 +3686,22 @@ pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
             crate::resource::buffer_bytes(*r as crate::object::This)?.0 as u64,
             desc,
         ),
-        View::Placed(false, resource, desc) if resource[0] == 1 => (
-            u64::from(desc[10]) | u64::from(desc[11]) << 32,
-            desc[..10].try_into().ok()?,
-        ),
+        View::Placed(false, resource, desc) if resource[0] == 1 => {
+            let base = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            if wild_address(base, "placed buffer view") {
+                return None;
+            }
+            (base, desc[..10].try_into().ok()?)
+        }
         View::Unordered(r, _, Some(desc)) => {
             let base = crate::resource::buffer_bytes(*r as crate::object::This)?.0 as u64;
             return unordered_range(base, desc);
         }
         View::Placed(true, resource, desc) if resource[0] == 1 => {
             let base = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            if wild_address(base, "placed unordered view") {
+                return None;
+            }
             return unordered_range(base, desc[..10].try_into().ok()?);
         }
         _ => return None,
@@ -3652,7 +3724,11 @@ pub(crate) fn view_address(view: &View) -> Option<u64> {
     const STRUCTURE: u32 = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
     match view {
         View::Shader(_, Some(desc)) if desc[1] == STRUCTURE => {
-            Some(u64::from(desc[4]) | u64::from(desc[5]) << 32)
+            let address = u64::from(desc[4]) | u64::from(desc[5]) << 32;
+            if wild_address(address, "ray-tracing structure view") {
+                return None;
+            }
+            Some(address)
         }
         _ => buffer_range(view).map(|range| range.0),
     }
@@ -3669,6 +3745,12 @@ fn write_view_address(data: usize, index: u32, view: Option<&View>) {
         return;
     }
     let address = view.and_then(view_address).unwrap_or(0);
+    let address = if address_ok(address) {
+        address
+    } else {
+        wild_address(address, "view address table");
+        0
+    };
     let at = (data + VIEW_ADDRESSES as usize) as *mut u32;
     // SAFETY: inside the mapping (`SLOT_STRIDES_BYTES`); shaders read it
     // while we write (each dword is one the slot had or has).

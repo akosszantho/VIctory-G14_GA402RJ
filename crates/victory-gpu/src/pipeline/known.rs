@@ -330,6 +330,10 @@ pub fn use_translations(dir: PathBuf) {
 /// the number before, and what came of it after: milliseconds and whether
 /// there is one.
 pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, bool)>)) {
+    // Warm workers make pipelines through `library::pipeline()`, which only
+    // stores them when the library's folder is known. A run sets this at
+    // startup; a warm child must do it here.
+    super::library::use_pipeline_cache(dir.to_path_buf());
     let mut places = HashMap::new();
     walk_shaders(dir, |stage, hash, at, len| { let _ = places.insert(hash, (stage, at, len)); });
     let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return };
@@ -356,6 +360,12 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
             .is_some();
         each(*n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
     }
+    // A warm worker compiles a batch and exits. Keep what it made in the
+    // library too: the driver's own cache does not stop the in-run
+    // `Load*Pipeline` calls from failing (0x80070057) and creating the mesh
+    // PSOs again, which suspends RDNA2. With one warm process at a time each
+    // child opens the library the previous one saved, so the batches add up.
+    super::library::save(true);
 }
 
 #[allow(clippy::type_complexity)]

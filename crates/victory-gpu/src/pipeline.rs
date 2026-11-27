@@ -18,6 +18,7 @@
 
 use std::collections::HashMap;
 use std::mem::offset_of;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
@@ -440,6 +441,17 @@ fn pipeline<'a>(this: This) -> &'a Pipeline {
     unsafe { &*this.cast::<Pipeline>() }
 }
 
+/// Shader stages a list has bound for the first time. The loading screens
+/// bind seven, the world's first frame binds seventeen; a switch that would
+/// serialize the driver's PSO creation must stay off until the world starts,
+/// or it slows loading enough that the world never arrives.
+static FIRST_BINDS: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the title has left the loading screens.
+pub(crate) fn world_reached() -> bool {
+    FIRST_BINDS.load(Ordering::Relaxed) >= 10
+}
+
 /// List method: logs each pipeline's shaders the first time a list binds
 /// it, so a run lists the shaders its frames need first.
 pub(crate) fn bound(this: This) {
@@ -447,11 +459,12 @@ pub(crate) fn bound(this: This) {
         return;
     }
     let p = pipeline(this);
-    if p.bound.swap(true, std::sync::atomic::Ordering::Relaxed) {
+    if p.bound.swap(true, Ordering::Relaxed) {
         return;
     }
     let frame = crate::frame::current();
     for shader in &p.shaders {
+        FIRST_BINDS.fetch_add(1, Ordering::Relaxed);
         tracing::info!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, "first bind");
     }
 }
@@ -464,7 +477,17 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     if this.is_null() {
         return None;
     }
-    make::ready(&pipeline(this).host)
+    let p = pipeline(this);
+    // Diagnostic: name the last mesh pipelines a list used before the driver
+    // suspends the device. D3D12's own breadcrumbs are empty on these losses.
+    static MESH_TRAIL: OnceLock<bool> = OnceLock::new();
+    if *MESH_TRAIL.get_or_init(|| crate::switch::on("VICTORY_MESH_TRAIL"))
+        && p.shaders.iter().any(|s| s.stage == "mesh")
+    {
+        let hashes: Vec<String> = p.shaders.iter().map(|s| format!("{} {}", s.stage, s.hash)).collect();
+        crate::host::trail(|| format!("mesh pipeline for a draw: {}", hashes.join(" + ")));
+    }
+    make::ready(&p.host)
 }
 
 /// Host pipelines queued and not made yet.

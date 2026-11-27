@@ -3649,7 +3649,7 @@ impl<'a> Lower<'a> {
 
     /// The title address in the root view `src` is built around, in a program
     /// with a spilled user-data table (`shader.rs` `USER_ROOT_ADDRESS`).
-    fn root_address(&mut self, src: &Source) -> Option<(V, V)> {
+    fn root_address(&mut self, src: &Source) -> Option<(V, V, V)> {
         use super::shader::USER_ROOT_ADDRESS;
         let Source::Built { address, .. } = src else {
             return None;
@@ -3664,7 +3664,10 @@ impl<'a> Lower<'a> {
         }
         let lo = self.host_word(RootType::Other(USER_ROOT_ADDRESS), rp.slot, 0);
         let hi = self.host_word(RootType::Other(USER_ROOT_ADDRESS + 1), rp.slot, 0);
-        Some((lo, hi))
+        // The same host bound the non-spilled root views get: the last byte
+        // the copy behind this root view may be read at.
+        let limit = self.host_word(RootType::LIMIT, rp.slot, u32::from(rp.slot));
+        Some((lo, hi, limit))
     }
 
     /// For an access through such a root view: the raw view of the host copy
@@ -3675,9 +3678,18 @@ impl<'a> Lower<'a> {
     /// shortcut: an access of several dwords is taken not to cross the end
     /// of a host copy (the builder's records lie on their size).
     fn root_memory(&mut self, src: &Source, off: V, guard: Option<V>, store: bool) -> Option<(V, V)> {
-        let (lo, hi) = self.root_address(src)?;
+        let (lo, hi, limit) = self.root_address(src)?;
         let c = self.cur;
         let i32t = self.s.t.i32;
+        // A wild positive offset used to reach gigabytes past the host copy
+        // (a device-removing page fault). Keep signed negative offsets - the
+        // structure builder reads headers below the root address too - but
+        // clamp everything above the copy's end to that end.
+        let positive_max = self.s.m.i32(i32::MAX as u32);
+        let negative = self.s.m.cmp(c, pred::IUGT, off, positive_max);
+        let over = self.s.m.cmp(c, pred::IUGT, off, limit);
+        let clamped = self.s.m.select(c, over, limit, off);
+        let off = self.s.m.select(c, negative, off, clamped);
         let sum = self.s.m.bin(c, Bin::Add, lo, off);
         let wrapped = self.s.m.cmp(c, pred::IULT, sum, lo);
         let carry = self.s.m.cast(c, Cast::ZExt, wrapped, i32t);
@@ -7864,6 +7876,20 @@ impl<'a> Lower<'a> {
             .max_by_key(|u| u.table_offset_dwords)
     }
 
+    /// Keeps raw accesses through the root view `h` (root parameter `slot`)
+    /// inside the memory behind it: a wild index read or wrote gigabytes
+    /// past it, into whatever host memory was freed there (a page fault).
+    fn limit_root_view(&mut self, h: V, slot: u8) {
+        if !super::limits_indices() || self.s.limits.iter().any(|l| l.0 == h) {
+            return;
+        }
+        // The limit is host data, as bytes the access may start at. The
+        // title's root views have no bound; a wild index used to reach past
+        // the host copy into freed memory (a device-removing page fault).
+        let limit = self.host_word(RootType::LIMIT, slot, u32::from(slot));
+        self.s.limits.push((h, limit));
+    }
+
     /// A handle for the descriptor `src` read at `site`.
     fn handle(
         &mut self,
@@ -7911,17 +7937,23 @@ impl<'a> Lower<'a> {
                     .map(|u| u.kind);
                 match (rp.root, kind, props.0) {
                     (RootType::Descriptor, Some(ResourceType::Cbv) | None, 13) => {
-                        Ok(self.s.root_cbv_handle(rp.slot))
+                        let h = self.s.root_cbv_handle(rp.slot);
+                        self.limit_root_view(h, rp.slot);
+                        Ok(h)
                     }
                     (RootType::Descriptor, Some(ResourceType::Srv), 11) => {
-                        Ok(self.s.root_srv_handle(rp.slot))
+                        let h = self.s.root_srv_handle(rp.slot);
+                        self.limit_root_view(h, rp.slot);
+                        Ok(h)
                     }
                     // A root UAV: a raw buffer whether the access reads
                     // (11) or writes (11 with the UAV bit). Indexed
                     // accesses reach here as raw ones at index times the
                     // entry's stride (`buffer`).
                     (RootType::Descriptor, Some(ResourceType::Uav), 11 | 0x100b) => {
-                        Ok(self.s.root_uav_handle(rp.slot))
+                        let h = self.s.root_uav_handle(rp.slot);
+                        self.limit_root_view(h, rp.slot);
+                        Ok(h)
                     }
                     (RootType::Descriptor, Some(ResourceType::Srv), 0x100b) => {
                         Err("a write through a root SRV")
@@ -7978,8 +8010,13 @@ impl<'a> Lower<'a> {
     /// device losses of runs n03 and n04) reads a structured one of 8 byte
     /// elements at 8 as raw bytes per lane.
     fn raw_twin(&mut self, src: &Source, index: V, sampler: bool, props: (u32, u32)) -> (V, bool) {
-        // Raw and constant buffers (DXIL resource kinds 11 and 13).
+        // Raw, structured and constant buffers (DXIL resource kinds 11, 12
+        // and 13). Structured loads (`rawBufferLoad.f32`, opcode 139) read
+        // the descriptor as a raw buffer too: without a twin, a computed
+        // index can land on a texture slot and the card decodes it as a
+        // wild VA (`0xffff02...` page fault on RDNA2).
         const RAW: u32 = 11;
+        const STRUCTURED: u32 = 12;
         const CONSTANT: u32 = 13;
         let first = super::shader::raw_views();
         let picked = |leaf: &&Source| {
@@ -7990,10 +8027,15 @@ impl<'a> Lower<'a> {
                 .get(load)
                 .and_then(|a| self.x.native.layout.get(a.param))
                 .is_some_and(|p| {
-                    p.root == RootType::ResourceHeap || (p.root == RootType::Table && props.0 & 0xFF == RAW)
+                    p.root == RootType::ResourceHeap
+                        || (p.root == RootType::Table && matches!(props.0 & 0xFF, RAW | STRUCTURED))
                 })
         };
-        if first == 0 || sampler || !matches!(props.0 & 0xFF, RAW | CONSTANT) || !src.leaves().iter().all(picked) {
+        if first == 0
+            || sampler
+            || !matches!(props.0 & 0xFF, RAW | STRUCTURED | CONSTANT)
+            || !src.leaves().iter().all(picked)
+        {
             return (index, false);
         }
         let c = self.cur;

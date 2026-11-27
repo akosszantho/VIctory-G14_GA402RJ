@@ -434,6 +434,13 @@ impl HostPipeline {
             );
         }
         let mesh = find("mesh");
+        // Diagnostic: the workers' mesh PSOs are made and loaded from the
+        // library during the world's first frame, while the draws themselves
+        // use vertex/pixel pipelines. RDNA2 suspends the device in that burst;
+        // this switch names it by leaving those PSOs out altogether.
+        if mesh.is_some() && crate::switch::on("VICTORY_NO_MESH_PSO") {
+            return refuse("host mesh pipelines disabled by VICTORY_NO_MESH_PSO", shaders);
+        }
         let stages = if let Some(cs) = compute {
             vec![(cs, D3D12_SHADER_VISIBILITY_ALL)]
         } else {
@@ -1086,6 +1093,9 @@ fn root_signature(
             },
         },
     };
+    // RDNA2 suspends the device when many root signatures / PSOs are made
+    // at once during the world's mesh pipeline burst.
+    let _creating = super::library::create_guard();
     // SAFETY: the description points at live arrays; the blob is read in
     // full before it is released.
     unsafe {

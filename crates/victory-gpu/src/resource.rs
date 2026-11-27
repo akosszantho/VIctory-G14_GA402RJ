@@ -2481,6 +2481,15 @@ pub(crate) fn host_resource<'a>(
     Some(unsafe { &*std::ptr::from_ref(&host.texture) })
 }
 
+#[cfg(windows)]
+pub(crate) fn host_state(this: This) -> Option<u32> {
+    if this.is_null() {
+        return None;
+    }
+    let (host, _) = hosted(this, true)?;
+    Some(host.state.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 /// Whether `this` is a valid title resource created by this runtime.
 #[cfg(windows)]
 pub(crate) fn is_resource(this: This) -> bool {

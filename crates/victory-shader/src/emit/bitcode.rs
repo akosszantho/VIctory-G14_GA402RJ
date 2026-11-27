@@ -303,6 +303,14 @@ impl Module {
     pub fn undef(&mut self, ty: Ty) -> V {
         self.constant(ty, Const::Undef)
     }
+    /// Whether `v` is the `undef` constant (a placeholder argument, not an
+    /// offset worth clamping).
+    pub fn is_undef(&self, v: V) -> bool {
+        match v {
+            V::Const(i) => matches!(self.consts[i as usize].1, Const::Undef),
+            _ => false,
+        }
+    }
     /// A constant struct or array of constants.
     pub fn aggregate(&mut self, ty: Ty, fields: &[V]) -> V {
         let ids = fields

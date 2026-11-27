@@ -425,12 +425,50 @@ fn same_name(name: &str) -> MutexGuard<'static, ()> {
     LOADING[at % LOADING.len()].lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// One driver call at a time. Shared by [`one_call`], [`create_guard`] and
+/// [`full_call`], so a library load, a store, a PSO creation and a root
+/// signature creation cannot overlap when `VICTORY_PSO_FULL_LOCK=1`.
+static SERIAL: Mutex<()> = Mutex::new(());
+
+/// `VICTORY_PSO_FULL_LOCK=1`: serialize every library call as well as every
+/// creation, but only after the world's first binds. The menu is left alone
+/// (a lock from the first pipeline on stalls loading, runs 41-44), while the
+/// world's concurrent loads/makes/creates are kept off each other's back.
+fn full_call() -> Option<MutexGuard<'static, ()>> {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if *ON.get_or_init(|| crate::switch::on("VICTORY_PSO_FULL_LOCK")) && crate::pipeline::world_reached() {
+        Some(SERIAL.lock().unwrap_or_else(|e| e.into_inner()))
+    } else {
+        None
+    }
+}
+
 /// With `VICTORY_LIBRARY_LOCK=1`: held by every library call, as before.
 fn one_call() -> Option<MutexGuard<'static, ()>> {
+    static LIB: OnceLock<bool> = OnceLock::new();
+    if *LIB.get_or_init(|| crate::switch::on("VICTORY_LIBRARY_LOCK")) {
+        return Some(SERIAL.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+    full_call()
+}
+
+/// With `VICTORY_PSO_CREATE_LOCK=1`: only one driver creation (a root
+/// signature or a PSO) at a time. On RDNA2 a burst of overlapping mesh
+/// pipeline creations during the world load suspends the device
+/// (`0x887A0005`), even after `victory warm` has filled the driver cache.
+pub(crate) fn create_guard() -> Option<MutexGuard<'static, ()>> {
     static ON: OnceLock<bool> = OnceLock::new();
-    static CALLING: Mutex<()> = Mutex::new(());
-    ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_LOCK").is_some_and(|v| v == "1"))
-        .then(|| CALLING.lock().unwrap_or_else(|e| e.into_inner()))
+    static CREATING: Mutex<()> = Mutex::new(());
+    // Serializing creates from the first menu pipeline on makes loading too
+    // slow: the title never reaches its world (runs 41-44). Arm the switch
+    // only once the world's first binds have happened.
+    if !crate::pipeline::world_reached() {
+        return None;
+    }
+    if *ON.get_or_init(|| crate::switch::on("VICTORY_PSO_CREATE_LOCK")) {
+        return Some(CREATING.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+    full_call()
 }
 
 const LIBRARY_FILE: &str = "host-pipelines.bin";
@@ -527,6 +565,7 @@ pub(crate) fn pipeline(
     let wide = HSTRING::from(name);
     let Some(library) = library() else {
         MADE.fetch_add(1, Ordering::Relaxed);
+        let _creating = create_guard();
         return create();
     };
     let began = std::time::Instant::now();
@@ -552,8 +591,10 @@ pub(crate) fn pipeline(
         }
         Err(e) => e,
     };
-    // Compiled outside any lock: compiles take up to seconds.
+    // Compiled outside the library locks: compiles take up to seconds.
+    // `VICTORY_PSO_CREATE_LOCK` may still serialize driver creations.
     let pso = {
+        let _creating = create_guard();
         let _call = call("make", name);
         create()?
     };

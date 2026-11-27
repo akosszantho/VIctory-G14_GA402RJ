@@ -359,6 +359,15 @@ impl Drop for SyncedHeaps {
     }
 }
 
+/// Whether records that waited for a draw are mirrored later for shaders
+/// that pick textures by index. `VICTORY_INDEX_PICK=0` leaves those slots as
+/// they were (diagnostic for the driver suspension at the world boundary).
+#[cfg(windows)]
+fn index_pick() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_INDEX_PICK").is_none_or(|v| v != "0"))
+}
+
 /// Mirrors records copied directly into placed shader-visible heaps. Calls
 /// to `Create*View` are already mirrored by [`mirror`]; raw CPU copies leave
 /// only write-watch pages to reveal which slots changed.
@@ -398,25 +407,32 @@ pub(crate) fn sync_heaps() {
         // for per-draw tables; raw writes there must not be mirrored.
         let mirrored_count = heap.desc.count.min(host.count());
         // The records of some frames ago that no draw read through a table
-        // since: a shader may pick them by index.
+        // since: a shader may pick them by index. Take them out of the
+        // queue either way, but the diagnostic switch can leave the host
+        // slots as they were.
         let before = host.copied_before(frame);
         let of_tables = std::sync::atomic::AtomicU64::new(0);
+        let pick = index_pick();
         let (pages_a_job, records_a_job) = sync_jobs();
-        let phase = crate::timeline::span("the heaps' records: those that waited");
-        crate::land::each_view(true, before.len().div_ceil(records_a_job), &|n| {
-            for &index in before.chunks(records_a_job).nth(n).unwrap_or_default() {
-                if host.copied_tabled(index, frame) {
-                    of_tables.fetch_add(1, Relaxed);
-                } else {
-                    host.mirror(index, start + u64::from(index) * step, false);
+        if pick {
+            let phase = crate::timeline::span("the heaps' records: those that waited");
+            crate::land::each_view(true, before.len().div_ceil(records_a_job), &|n| {
+                for &index in before.chunks(records_a_job).nth(n).unwrap_or_default() {
+                    if host.copied_tabled(index, frame) {
+                        of_tables.fetch_add(1, Relaxed);
+                    } else {
+                        host.mirror(index, start + u64::from(index) * step, false);
+                    }
                 }
-            }
-        });
-        phase.end();
+            });
+            phase.end();
+        }
         let of_tables = of_tables.into_inner();
         tabled += of_tables;
-        mirrored += before.len() as u64 - of_tables;
-        kinds[4] += before.len() as u64 - of_tables;
+        if pick {
+            mirrored += before.len() as u64 - of_tables;
+            kinds[4] += before.len() as u64 - of_tables;
+        }
         // Those of the changed pages, made together at the end.
         let mut make: Vec<u32> = Vec::new();
         let mut taken_in_check: Vec<(u32, u32)> = Vec::new();

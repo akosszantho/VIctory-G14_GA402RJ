@@ -330,6 +330,42 @@ fn parse_loop_limit(value: Option<&str>) -> u32 {
     }
 }
 
+/// Whether programs that reach memory by address (ray tracing and what
+/// builds its structures) translate: `VICTORY_RAYS=1`.
+// shortcut: off until they run without stopping the host GPU.
+pub fn rays() -> bool {
+    static RAYS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *RAYS.get_or_init(|| cfg!(test) || std::env::var("VICTORY_RAYS").is_ok_and(|v| v == "1"))
+}
+
+/// Slots the host's view heaps have at least (`victory-gpu` pads them); the
+/// last is always null. The title's heap is 1,245,184 slots, with
+/// `victory-gpu`'s own slots after it.
+pub const VIEW_SLOTS: u32 = 2_294_784;
+
+/// Those before the views of memory by address, which programs without
+/// such views stay below.
+pub const OWN_SLOTS: u32 = VIEW_SLOTS - 1024;
+
+
+/// Whether heap indices are kept below [`VIEW_SLOTS`]: skinning programs
+/// take them from title data, and one past the heap stops the host GPU.
+#[cfg(not(test))]
+fn limits_indices() -> bool {
+    true
+}
+
+/// Off in tests, so fixtures keep their code, unless a test turns it on.
+#[cfg(test)]
+fn limits_indices() -> bool {
+    LIMITS_IN_TESTS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+thread_local! {
+    static LIMITS_IN_TESTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// A translated shader and what the host binds for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostShader {

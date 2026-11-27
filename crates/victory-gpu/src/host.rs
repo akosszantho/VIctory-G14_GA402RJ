@@ -7070,8 +7070,14 @@ impl HostList {
 
     #[cfg(feature = "diagnostics")]
     fn note(&self, what: impl FnOnce() -> String, range: Option<(u64, u64)>) {
+        static OP_TRAIL: OnceLock<bool> = OnceLock::new();
+        let what = what();
+        if *OP_TRAIL.get_or_init(|| crate::switch::on("VICTORY_OP_TRAIL")) {
+            let list = std::ptr::from_ref(self) as usize;
+            crate::host::trail(|| format!("op {list:#x}: {what}"));
+        }
         if !dred_on() {
-            crate::capture::op(std::ptr::from_ref(self) as usize, what);
+            crate::capture::op(std::ptr::from_ref(self) as usize, || what.clone());
             return;
         }
         {
@@ -7081,7 +7087,6 @@ impl HostList {
                 // SAFETY: an open list and our query heap.
                 unsafe { self.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
             }
-            let what = what();
             crate::capture::op(std::ptr::from_ref(self) as usize, || what.clone());
             let text: Vec<u16> = what.encode_utf16().chain([0]).collect();
             const UNICODE: u32 = 0;

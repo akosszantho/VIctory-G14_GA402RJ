@@ -372,6 +372,10 @@ pub enum RootType {
 }
 
 impl RootType {
+    /// Not the title's: the last offset a raw root-view access may start at,
+    /// as host data (root views have no bounds); `dword` is the root slot.
+    pub const LIMIT: RootType = RootType::Other(0x4C49_4D54);
+
     fn from_raw(raw: u32) -> Self {
         match raw {
             0 => RootType::Constants,

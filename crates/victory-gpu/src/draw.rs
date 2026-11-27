@@ -8,6 +8,7 @@
 //! stencil reference, topology, targets) is set on the host list as the
 //! title sets it.
 
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use victory_shader::resource::RootIndexedView;
@@ -807,6 +808,12 @@ pub(crate) fn dispatched() -> u64 {
 /// texture, and [`crate::descriptor::RtvRecord::key`].
 type TargetKey = (usize, (usize, [u32; 7]));
 
+#[cfg(feature = "diagnostics")]
+fn target_state_diag() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TARGET_STATE").is_some_and(|v| v != "0"))
+}
+
 /// The host address of a root view: its buffer's host copy, or for a
 /// constant buffer not 256-byte aligned there (the console needs 16) a
 /// copy in upload memory.
@@ -836,6 +843,21 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
         return Some(gpu);
     }
     list.fill_scratch(address as *const u8, len)
+}
+
+/// The last byte offset a raw access through the root view at `address` may
+/// start at: the host copy ends `left` bytes on. A wild index used to reach
+/// gigabytes past the copy (a device-removing page fault on RDNA2). The last
+/// 16 bytes are left whole for a four-dword access (the shader keeps accesses
+/// at or before this offset).
+fn root_limit(address: u64) -> u32 {
+    const REACH: u64 = 1 << 20;
+    crate::shadow::find(address, REACH).map_or(0, |s| {
+        s.left(address)
+            .saturating_sub(16)
+            .min(u64::from(u32::MAX) - 16) as u32
+            & !3
+    })
 }
 
 macro_rules! once {
@@ -1127,6 +1149,8 @@ impl State {
         self.targets.clear();
         let mut views = Vec::with_capacity(handles.len());
         let mut keys = Vec::with_capacity(handles.len());
+        #[cfg(feature = "diagnostics")]
+        let mut target_states = Vec::new();
         for &h in handles {
             let Some(record) = crate::descriptor::rtv_record(h) else {
                 once!(
@@ -1153,6 +1177,19 @@ impl State {
             };
             self.targets.push(record.resource as usize);
             #[cfg(feature = "diagnostics")]
+            if target_state_diag() {
+                // SAFETY: the host resource is live while this list holds its view.
+                let d = unsafe { texture.GetDesc() };
+                if d.Width == 3840 && d.Height == 2160 {
+                    target_states.push(format!(
+                        "{:p}/f{} state {:#x}",
+                        texture.as_raw(),
+                        record.desc().map_or(0, |v| v.Format.0),
+                        crate::resource::host_state(record.resource).unwrap_or(0)
+                    ));
+                }
+            }
+            #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
             views.push((Some(texture), record.desc()));
             keys.push((texture.as_raw() as usize, record.key()));
@@ -1171,6 +1208,24 @@ impl State {
             Some((texture, record))
         });
         let now = (keys, dsv.as_ref().map(|(texture, record)| (texture.as_raw() as usize, record.key())));
+        #[cfg(feature = "diagnostics")]
+        if target_state_diag() {
+            let depth = dsv.as_ref().and_then(|(texture, record)| {
+                // SAFETY: the host resource is live while this list holds its view.
+                let d = unsafe { texture.GetDesc() };
+                (d.Width == 3840 && d.Height == 2160).then(|| {
+                    format!(
+                        "{:p}/f{} state {:#x}",
+                        texture.as_raw(),
+                        record.depth_desc().map_or(0, |v| v.Format.0),
+                        crate::resource::host_state(record.resource).unwrap_or(0)
+                    )
+                })
+            });
+            if !target_states.is_empty() || depth.is_some() {
+                tracing::info!(targets = ?target_states, depth = ?depth, "4K target state before bind");
+            }
+        }
         static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *CACHE.get_or_init(|| std::env::var("VICTORY_BIND_CACHE").map_or(true, |v| v != "0"))
             && self.host_targets.as_ref() == Some(&now)
@@ -1329,9 +1384,15 @@ impl State {
             return 0;
         }
         if kind == USER_ROOT_ADDRESS || kind == USER_ROOT_ADDRESS + 1 {
+            // A root SRV the title set to a texture descriptor has an address
+            // that is no title buffer: `root_memory()` would turn it into a
+            // wild host VA and remove the device. Only hand the shader an
+            // address a host copy actually covers.
             return match self.roots_ref(compute).get(usize::from(slot)) {
-                Some(&Root::View(address)) if kind == USER_ROOT_ADDRESS => address as u32,
-                Some(&Root::View(address)) => (address >> 32) as u32,
+                Some(&Root::View(address)) if !crate::descriptor::host::address_ok(address) => 0,
+                Some(&Root::View(address)) if crate::shadow::find(address, 1).is_some() => {
+                    if kind == USER_ROOT_ADDRESS { address as u32 } else { (address >> 32) as u32 }
+                }
                 _ => 0,
             };
         }
@@ -1353,6 +1414,12 @@ impl State {
             return 0;
         }
         let address = self.view_address(compute, slot, dword);
+        let address = if crate::descriptor::host::address_ok(address) {
+            address
+        } else {
+            tracing::warn!(address = format_args!("{address:#x}"), slot, dword, "wild view address read as 0");
+            0
+        };
         if address == 0 {
             // The first few say what lies there instead.
             static SAID: AtomicU64 = AtomicU64::new(0);
@@ -1676,6 +1743,24 @@ impl State {
                     }
                 };
                 for u in &t.host.user_data {
+                    if u.root == RootType::LIMIT {
+                        let limit = match self.roots_ref(compute).get(u.dword as usize) {
+                            Some(&Root::View(address)) => {
+                                let limit = root_limit(address);
+                                // A constant-buffer copy is only 64 KiB here;
+                                // SRVs and UAVs reach to their copy's end.
+                                if stage.root_cbvs.iter().any(|&(slot, _)| u32::from(slot) == u.dword)
+                                {
+                                    limit.min(1 << 16)
+                                } else {
+                                    limit
+                                }
+                            }
+                            _ => 0,
+                        };
+                        values[u.index as usize] = limit;
+                        continue;
+                    }
                     if let RootType::Other(kind) = u.root {
                         values[u.index as usize] =
                             self.host_word(compute, kind, u.slot, u.dword, memory.as_ref());
@@ -3901,6 +3986,15 @@ impl State {
     /// A draw with the pipeline `p` was recorded (as [`State::buffers_written`]
     /// if its shaders can store to buffers).
     fn drew(&mut self, list: &HostList, p: Option<&HostPipeline>) {
+        // Diagnostic: D3D12 breadcrumbs are empty when RDNA2 suspends the
+        // device internally. Keep the last draws in our own trail instead.
+        static DRAW_TRAIL: OnceLock<bool> = OnceLock::new();
+        if *DRAW_TRAIL.get_or_init(|| crate::switch::on("VICTORY_DRAW_TRAIL")) {
+            match p {
+                Some(p) => crate::host::trail(|| format!("draw recorded: {}", p.name)),
+                None => crate::host::trail(|| "draw recorded: no host pipeline".to_owned()),
+            }
+        }
         if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
             self.batch = None;
         }
