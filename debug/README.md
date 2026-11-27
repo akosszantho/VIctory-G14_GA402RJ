@@ -304,9 +304,37 @@ powershell -NoProfile -ExecutionPolicy Bypass -File 'debug\capture-window-series
    and lists hold the `Arc<Shadow>` because of them. This is active binding,
    not a list-reset leak; shortening list lifetime would be unsafe. M2
    diagnostics will confirm with top-N/overlap samples. No code change made.
-9. Update `PROGRESS.md` and this file with command output and JSON paths.
+9. M2 diagnostics-only attribution (`VICTORY_WINDOW_ATTRIBUTION=1`, default
+   OFF, `shadow.rs`+`copystat.rs` only, release behavior unchanged; checks and
+   `shadow window_budget` tests passed). Diag binary actually used:
+   `target\diag\victory.exe` 20:38:26, 16695296 bytes, SHA256
+   `050215F4CD5718A6613B7D07D1EB21B6A84D9DFD84ACB6FC930E4CF2CA9F46D9`
+   (an earlier `B42CB3D2...` report was corrected). Single diag run PID 10928,
+   matched window 8/8: PM median **13.89 GiB**, draws 2436, fps 1
+   (`debug\metrics-m2-attribution-*.json`); only a benign `0x887A002D`
+   debug-layer warning, no device removal/ERROR/panic. Final attribution:
+   `total=752 len=3632MiB copied=1504MiB idle_ms=2000`; every `held=true`
+   bucket is also `slot=true` (268/1160 MiB + 344/1376 MiB), top samples show
+   544–1546 slot refs on single 8 MiB windows; no lasting `held=true
+   slot=false` bucket. The 2472 MB previously called "list-held" is active
+   descriptor-slot binding, not a list-reset leak; shortening list lifetime
+   would be unsafe. 346 unsized/root-view windows (1384 MiB, 34874 asks) are
+   active too. Only 26 idle windows / 196 MiB (copied 2 MiB) are sweepable.
+10. Switch-only paired A/B of `VICTORY_WINDOW_BUDGET_MB=0` (restores the
+   original sweep; only idle, `strong_count==1`, `refs==1` windows) on the
+   unchanged release binary, approved wrapper, 14 GiB, matched
+   `draws=[500,2500], fps>=0.5`, 8/8 samples each. The user had to start the
+   game manually because in-game Enter advance does not work; sampling was
+   done only after manual start. Baseline (512 MiB cap): PM median **14.15
+   GiB**, draws 1928 (`debug\metrics-ab-budget-baseline-series.json`).
+   Budget=0: PM median **14.76 GiB**, draws 2014
+   (`debug\metrics-ab-windowbudget0-series.json`). Delta **+0.61 GiB** —
+   rejected, no RAM gain. No 0x887A/device removal/ERROR/panic; game stopped.
+   Conclusion: no proven RAM reduction from any tested switch; do not touch
+   sweep, pools or lifetimes without stronger evidence.
+11. Update `PROGRESS.md` and this file with command output and JSON paths.
    Commit/push only stable, built, tested state; clean PNG/log clutter after push.
-10. Server offload: the Hungary machine (Server 2016, integrated GPU only,
+12. Server offload: the Hungary machine (Server 2016, integrated GPU only,
    1000 Mbps + Tailscale, poor local net) cannot run the game or loan RAM over
    the network. Only build/log/git-mirror/artifact offload is practical, and
    only after local RAM/stability is solved.
