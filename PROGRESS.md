@@ -397,3 +397,13 @@ A Belobug `80e504c` root-view clamp **nem elég önmagában**: az első két fut
 - Ellenőrzés: `cargo check --locked -p victory-gpu --lib` exit 0; `cargo test --locked -p victory-gpu --lib host::panel` 8 passed / 0 failed; `cargo build --locked --release -p victory` exit 0. Release SHA256: `257A2E24310C99FBC4D9A5F9CE542C9AFCCB1FB053A5B30AA01FCD043A96BF33`.
 - A játékot a felhasználó kérésére leállítottuk a build előtt (`victory.exe` PID 21456 és a hozzá tartozó `play`/mérő PowerShell). A `queue.rs`-ben egy másik agent Xbox queue no-op vtable bejegyzése is benne van; nem írtuk felül, és a release build azt is lefordította.
 
+### 2026-11-27 20:0x — VIctory-pool A/B, session bridge, szerverkérdés
+
+- Három azonos ablakú mérés (`draws=[500,2500], fps>=0.5`, mindegyik 8/8 használható minta, `debug/capture-window-series.ps1`), változatlan `-Safe -ThrottleWatchdog -Build release` profillal és 14 GiB korláttal:
+  - baseline (`VICTORY_CARD_BUFFERS_MB=64`): PM medián **13,90 GiB**, WS 0,288, phys avail 2,10, commit avail 0,84, draws 1192, fps 1 (`debug/metrics-ab-baseline-series.json`).
+  - `VICTORY_CARD_BUFFERS_MB=0`: PM **13,97 GiB**, WS 1,527, phys avail 1,21, commit avail 1,37, draws 674, fps 1 (`debug/metrics-ab-card0-series.json`). A commit-különbség nem tulajdonítható a változónak: a draw-szám 1192-ről 674-re esett, tehát másik jelenetet mértünk. PM nem javult → **elutasítva**, a 64 marad.
+  - `VICTORY_SCRATCH_POOL=0`: PM **15,36 GiB**, WS 1,138, phys avail 1,06, commit avail 0,90, draws 717, fps 2 (`debug/metrics-ab-scratch0-series.json`). PM +1,46 GiB a baseline-hoz képest → **elutasítva**, az alapértelmezett scratch pool marad.
+- Minden mérés után a játékot leállítottuk (`CloseMainWindow`, szükség esetén `Stop-Process -Force`), nem maradt két példány. A másik agent `texture.rs` és `scripts/play.ps1` módosításait nem írtuk felül; a jelenlegi release EXE SHA256 `257A2E24310C99FBC4D9A5F9CE542C9AFCCB1FB053A5B30AA01FCD043A96BF33`, ezért a `VICTORY_TEXTURE_STAGING_MB` változónak még nincs kódútja ebben a binárisban.
+- Session bridge: `gta6_ram` ↔ `gta6_debug` üzenetek sorba állítva és visszaigazoltan kézbesítve. A plugin globálisan (`~/.config/opencode/plugins/session-bridge.ts`) és a repo `.opencode/plugins/` könyvtárában is aktív; használat: `docs/SESSION-BRIDGE.md`.
+- Szerverkérdés: a magyarországi gép (Windows Server 2016, **csak integrált GPU**, 1000 Mbps + Tailscale, de rossz helyi net) nem alkalmas a játék távoli futtatására (nincs dedikált D3D12 GPU), és a RAM hálózaton át nem kölcsönözhető a textúrákhoz/commithez. Reális, kis sávszélességű offload: build-, log- és git-tükör/artifact-munka Tailscalen keresztül — ezt csak a RAM/stabilitás megoldása után érdemes bevezetni.
+

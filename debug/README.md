@@ -236,14 +236,26 @@ powershell -NoProfile -ExecutionPolicy Bypass -File 'debug\capture-window-series
    the main growth is title-touched memory, while VIctory texture/staging pools
    were small in the key sample. Texture work can amplify the stall, not prove
    the leak.
-3. First matched A/B: current `VICTORY_CARD_BUFFERS_MB=64` vs `0` via `-More`,
-   using `debug\capture-window-series.ps1` with identical draw/fps windows.
-   Keep only if PM and commit avail improve with no fps/draw regression.
-   `VICTORY_SCRATCH_POOL=0` is the second VIctory-owned candidate if that is
-   inconclusive; it is not on the forbidden list.
-4. For attribution, use observability only:
+3. VIctory-owned A/B is **done and both candidates rejected** (identical
+   `draws=[500,2500], fps>=0.5` window, 8/8 samples each):
+   - `debug\metrics-ab-baseline-series.json` (`CARD_BUFFERS_MB=64`): PM median
+     13.90 GiB, WS 0.288, phys avail 2.10, commit avail 0.84, draws 1192, fps 1.
+   - `debug\metrics-ab-card0-series.json` (`CARD_BUFFERS_MB=0`): PM 13.97 GiB,
+     draws 674. The lower/higher commit availability is scene-dependent, so
+     keep 64; no PM win.
+   - `debug\metrics-ab-scratch0-series.json` (`SCRATCH_POOL=0`): PM 15.36 GiB
+     (+1.46 GiB), draws 717, fps 2. Keep the default scratch pool.
+   Enter snapshots: `debug\metrics-ab-*-enter.json`. Game stopped after each
+   run; no second instance was left running.
+4. **Next:** attribution only, no source changes:
    `-More @{VICTORY_MEMORY_CATEGORIES='1'; VICTORY_CARD_ACCOUNTING='1'}`.
    Check `HEAP_TEXTURES_WAITING` / `HEAP_TEXTURES_QUEUE` and copystat category
-   lines at the same gameplay draw threshold, not at the 11-draw menu.
+   lines at the same gameplay draw threshold, not at the 11-draw menu. The
+   other agent's uncommitted `texture.rs` staging cap must not be overwritten;
+   the current release EXE `257A2E24...` does not contain it yet.
 5. Update `PROGRESS.md` and this file with command output and JSON paths.
    Commit/push only stable, built, tested state; clean PNG/log clutter after push.
+6. Server offload: the Hungary machine (Server 2016, integrated GPU only,
+   1000 Mbps + Tailscale, poor local net) cannot run the game or loan RAM over
+   the network. Only build/log/git-mirror/artifact offload is practical, and
+   only after local RAM/stability is solved.
