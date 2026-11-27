@@ -332,9 +332,26 @@ powershell -NoProfile -ExecutionPolicy Bypass -File 'debug\capture-window-series
    rejected, no RAM gain. No 0x887A/device removal/ERROR/panic; game stopped.
    Conclusion: no proven RAM reduction from any tested switch; do not touch
    sweep, pools or lifetimes without stronger evidence.
-11. Update `PROGRESS.md` and this file with command output and JSON paths.
+11. Read-only trace of the remaining `held=false slot=false idle=false` bucket
+   (111 windows / 884 MiB, copied 1 MiB, fresh `used`): `VICTORY_INPLACE` and
+   `VICTORY_PORT_CONSTANTS` are off and `VICTORY_WINDOWS_BAR_MB` defaults to 0
+   (`shadow.rs:508-512`), so these are real host shared buffers (actual PM),
+   not placed/mapped views. `note()` (`shadow.rs:5678-5693`) refreshes `used`
+   on every `loose()` lookup, so frequent lookups keep them `idle=false` while
+   their per-page `copied` array stays nearly empty;
+   `watch::nothing_new` (`watch.rs:1369-1386`) also returns true when
+   `ranged != 0` (a larger range was already copied; `shadow.rs:4169-4172`),
+   so a small window can be served without its own pages ever being marked.
+   Conclusion: these are frequently looked-up mapping placeholders, not a
+   leak. Releasing them despite fresh `used` would make the next lookup
+   recreate and actually copy them — matching the measured +0.61 GiB from
+   `VICTORY_WINDOW_BUDGET_MB=0`. No correctness-safe, switch-gated lifetime
+   change exists for this bucket; lazy buffer sizing would be architectural,
+   not a switch. gta6_debug committed M2 himself as `709cf766`; the analysis
+   was sent to him for challenge (seq 42). No game run, no source change.
+12. Update `PROGRESS.md` and this file with command output and JSON paths.
    Commit/push only stable, built, tested state; clean PNG/log clutter after push.
-12. Server offload: the Hungary machine (Server 2016, integrated GPU only,
+13. Server offload: the Hungary machine (Server 2016, integrated GPU only,
    1000 Mbps + Tailscale, poor local net) cannot run the game or loan RAM over
    the network. Only build/log/git-mirror/artifact offload is practical, and
    only after local RAM/stability is solved.
