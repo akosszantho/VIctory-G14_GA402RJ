@@ -1,0 +1,92 @@
+{
+    "time":  "2026-11-27 20:12:45",
+    "variant":  "attribution",
+    "pid":  8612,
+    "window":  "draws=[500,2500], fps\u003e=0.5",
+    "requested_samples":  8,
+    "usable_samples":  6,
+    "skipped_samples":  2,
+    "pm_median_gib":  14.32,
+    "pm_mean_gib":  14.33,
+    "pm_min_gib":  14.32,
+    "pm_max_gib":  14.35,
+    "ws_median_gib":  0.62,
+    "phys_avail_median_gib":  1.64,
+    "commit_avail_median_gib":  2.26,
+    "draws_median":  1192,
+    "fps_median":  1,
+    "samples":  [
+                    {
+                        "time":  "2026-11-27 20:12:41",
+                        "variant":  "attribution",
+                        "pid":  8612,
+                        "title":  "Americas | VIctory 1 fps 1503.2 ms/frame 1192 draws/frame",
+                        "fps":  1,
+                        "draws_per_frame":  1192,
+                        "pm_gib":  14.32,
+                        "ws_gib":  1.955,
+                        "phys_avail_gib":  1.24,
+                        "commit_avail_gib":  1.12
+                    },
+                    {
+                        "time":  "2026-11-27 20:12:41",
+                        "variant":  "attribution",
+                        "pid":  8612,
+                        "title":  "Americas | VIctory 1 fps 1503.2 ms/frame 1192 draws/frame",
+                        "fps":  1,
+                        "draws_per_frame":  1192,
+                        "pm_gib":  14.32,
+                        "ws_gib":  0.429,
+                        "phys_avail_gib":  1.52,
+                        "commit_avail_gib":  1.36
+                    },
+                    {
+                        "time":  "2026-11-27 20:12:42",
+                        "variant":  "attribution",
+                        "pid":  8612,
+                        "title":  "Americas | VIctory 1 fps 1503.2 ms/frame 1192 draws/frame",
+                        "fps":  1,
+                        "draws_per_frame":  1192,
+                        "pm_gib":  14.32,
+                        "ws_gib":  0.429,
+                        "phys_avail_gib":  1.75,
+                        "commit_avail_gib":  2.21
+                    },
+                    {
+                        "time":  "2026-11-27 20:12:43",
+                        "variant":  "attribution",
+                        "pid":  8612,
+                        "title":  "Americas | VIctory 1 fps 1503.2 ms/frame 1192 draws/frame",
+                        "fps":  1,
+                        "draws_per_frame":  1192,
+                        "pm_gib":  14.32,
+                        "ws_gib":  0.429,
+                        "phys_avail_gib":  1.99,
+                        "commit_avail_gib":  2.39
+                    },
+                    {
+                        "time":  "2026-11-27 20:12:43",
+                        "variant":  "attribution",
+                        "pid":  8612,
+                        "title":  "Americas | VIctory 1 fps 1503.2 ms/frame 1192 draws/frame",
+                        "fps":  1,
+                        "draws_per_frame":  1192,
+                        "pm_gib":  14.33,
+                        "ws_gib":  0.812,
+                        "phys_avail_gib":  1.84,
+                        "commit_avail_gib":  2.31
+                    },
+                    {
+                        "time":  "2026-11-27 20:12:44",
+                        "variant":  "attribution",
+                        "pid":  8612,
+                        "title":  "Americas | VIctory 1 fps 1503.2 ms/frame 1192 draws/frame",
+                        "fps":  1,
+                        "draws_per_frame":  1192,
+                        "pm_gib":  14.35,
+                        "ws_gib":  1.934,
+                        "phys_avail_gib":  1.09,
+                        "commit_avail_gib":  2.33
+                    }
+                ]
+}

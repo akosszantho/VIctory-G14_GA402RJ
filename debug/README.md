@@ -247,15 +247,28 @@ powershell -NoProfile -ExecutionPolicy Bypass -File 'debug\capture-window-series
      (+1.46 GiB), draws 717, fps 2. Keep the default scratch pool.
    Enter snapshots: `debug\metrics-ab-*-enter.json`. Game stopped after each
    run; no second instance was left running.
-4. **Next:** attribution only, no source changes:
-   `-More @{VICTORY_MEMORY_CATEGORIES='1'; VICTORY_CARD_ACCOUNTING='1'}`.
-   Check `HEAP_TEXTURES_WAITING` / `HEAP_TEXTURES_QUEUE` and copystat category
-   lines at the same gameplay draw threshold, not at the 11-draw menu. The
-   other agent's uncommitted `texture.rs` staging cap must not be overwritten;
-   the current release EXE `257A2E24...` does not contain it yet.
-5. Update `PROGRESS.md` and this file with command output and JSON paths.
+4. Attribution-only run is **done on the current binary**, no source changes:
+   `-More @{VICTORY_MEMORY_CATEGORIES='1'; VICTORY_CARD_ACCOUNTING='1'}` with
+   the approved wrapper. PID 8612, Enter 13.47 GiB / 3032 draws
+   (`debug\metrics-attribution-enter.json`); matched window 6/8 samples:
+   PM median 14.32 GiB, WS 0.62, phys avail 1.64, commit avail 2.26,
+   draws 1192, fps 1 (`debug\metrics-attribution-series.json`). Game stopped.
+   Binary correction: `-Build release` launches `target\release\victory.exe` =
+   `0347D3EB...` (19:03:59, cap build), which is what the three A/B runs used;
+   the old `257A2E24...` remains at `target\release\deps\victory.exe` (18:45:14).
+   No binary swap was made. The other agent's uncommitted `texture.rs` and
+   `play.ps1` changes were left intact.
+5. **Attribution gap:** no `HEAP_TEXTURES_WAITING` / `HEAP_TEXTURES_QUEUE` or
+   `memory by category` line appeared. `copystat::log` is only called inside
+   `#[cfg(feature = "diagnostics")]` (`copystat.rs:1051`, `host.rs:9568`), and
+   plain release does not enable that feature. `VICTORY_CARD_ACCOUNTING` logs
+   only when the card has no room (not the case here). Pressure still reports
+   `texture_staging_mib=36`. A fresh `--profile diag -p victory --features
+   diagnostics` build is needed for real categories; coordinate before building
+   and do not use the stale 15:03 diag exe.
+6. Update `PROGRESS.md` and this file with command output and JSON paths.
    Commit/push only stable, built, tested state; clean PNG/log clutter after push.
-6. Server offload: the Hungary machine (Server 2016, integrated GPU only,
+7. Server offload: the Hungary machine (Server 2016, integrated GPU only,
    1000 Mbps + Tailscale, poor local net) cannot run the game or loan RAM over
    the network. Only build/log/git-mirror/artifact offload is practical, and
    only after local RAM/stability is solved.
