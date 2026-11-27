@@ -285,9 +285,19 @@ powershell -NoProfile -ExecutionPolicy Bypass -File 'debug\capture-window-series
    at 20:20:17): 744 loose windows hold 3648 MB and 174 snapshot buffers hold
    375 MB, but held-by-list and length-less copies are still referenced, so
    **no sweep/pool/decommit change was made**.
-7. Update `PROGRESS.md` and this file with command output and JSON paths.
+7. Window grid/tails switch-only A/Bs on the unchanged release binary
+   (`0347D3EB...`, approved wrapper, 14 GiB, matched `draws=[500,2500],
+   fps>=0.5`): `VICTORY_WINDOW_KB=1024` gave PM median **13.94 GiB** (8/8,
+   draws 1210, fps 2) vs baseline 13.90 — no win, rejected
+   (`debug\metrics-ab-windowkb1024-*.json`). Adding `VICTORY_WINDOW_TAILS=1`
+   gave only 1/8 usable samples (scene swung 830–3652 draws, 0–2 fps) and an
+   out-of-window snapshot of 14.68 GiB / 830 draws; no device errors, but no
+   evidence of a PM reduction — inconclusive and rejected
+   (`debug\metrics-ab-windowtails-*.json`). Game stopped after each run; no
+   source, binary, `texture.rs` or `play.ps1` changes.
+8. Update `PROGRESS.md` and this file with command output and JSON paths.
    Commit/push only stable, built, tested state; clean PNG/log clutter after push.
-8. Server offload: the Hungary machine (Server 2016, integrated GPU only,
+9. Server offload: the Hungary machine (Server 2016, integrated GPU only,
    1000 Mbps + Tailscale, poor local net) cannot run the game or loan RAM over
    the network. Only build/log/git-mirror/artifact offload is practical, and
    only after local RAM/stability is solved.
