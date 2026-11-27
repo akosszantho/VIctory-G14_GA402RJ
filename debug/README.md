@@ -280,8 +280,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File 'debug\capture-window-series
    (window pages copied 2 → 1470, held by lists 0 → 2472, without a length
    0 → 1376). Meanwhile texture pool shrank 1088 → 512 MB and staging pool
    128 → 64 MB; `texture_staging_mib=23`. `VICTORY_WINDOW_BUDGET_MB=512`
-   comes from `play.ps1:349` (not logged). Held-by-list and length-less copies
-   are still referenced, so **no sweep/pool/decommit change was made**.
+   comes from `play.ps1:349` (not logged). No `sweep:` line appeared and
+   `memory let go` showed 0 windows until the final sample (2 windows / 12 MB
+   at 20:20:17): 744 loose windows hold 3648 MB and 174 snapshot buffers hold
+   375 MB, but held-by-list and length-less copies are still referenced, so
+   **no sweep/pool/decommit change was made**.
 7. Update `PROGRESS.md` and this file with command output and JSON paths.
    Commit/push only stable, built, tested state; clean PNG/log clutter after push.
 8. Server offload: the Hungary machine (Server 2016, integrated GPU only,
