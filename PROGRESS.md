@@ -366,3 +366,17 @@ A Belobug `80e504c` root-view clamp **nem elég önmagában**: az első két fut
   1. A `shared_buffer`-be tett `admit_buffer(headroom())` gate **nem** „ejti el a munkát és próbálja újra később": a `host.rs:4959` és `host.rs:5277` hívóknál a `None` azonnal `fail(...)`; a legtöbb más hívó `?`-vel szintén hibát ad. A komment tehát pontatlan, és a gate nem csökkenti mérhetően a `made[3]`-at, csak megakadályozza a létrehozást.
   2. A nyomás küszöbök `3/4 → 6/6` GiB (belépés) és `5/6 → 8/8` GiB (kilépés) módosítása **méréssel nem igazolt**, ezért nem nevezhető bevált RAM-optimalizációnak.
 - Döntés: a futás közben nem váltunk kódot. A patch jelenlegi exe-ben marad a W-igazolásig; utána vagy visszaállítjuk a nem igazolt részeket, vagy csak méréssel alátámasztott, szűk körű módosítást tartunk meg.
+
+### 17:15–: visszaállított baseline, commit/push, panel-allokáció mérése
+
+- A nem biztonságos `residency.rs`/`host.rs` patch visszaállítva (`git diff` üres). `cargo build --locked --release -p victory`: exit 0; `residency::tests`: 3 passed. Commit `8372117` (35 fájl, +4312/-188) a 8,29 GiB-os ETL/XML és a logok/PNG-k nélkül.
+- A push az `origin`-re 403-at adott (`avatarmanz` repo, `akosszantho` hitelesítés). A felhasználó az `akosszantho/VIctory-G14_GA402RJ` repót jelölte meg; a `g14` remote felvéve. A távoli `main` (16 saját RT/ambient commit) és a lokális `main` (52 commit) elvált, ezért **nem** történt force push: a lokális commit a `local-main` ágra került (`83721175`); a távoli `main` változatlan.
+- Baseline mérés (`debug/metrics-before.json`, `debug/capture-metrics.ps1`): PID 21804, 762 draws/frame, 1 fps, PM 13,22 GiB, WS 0,835 GiB, phys avail 1,45 GiB, commit avail 0,32 GiB, focus=True, Enter nyomva. A képernyő valódi 3D játék (később 2257–6485 draws/frame), de a watchdog folyamatosan throttle-ol (0,2–1 fps).
+- Egyetlen módosított opcionális allokációs hely: `host/panel.rs::draw` — a HUD-kapcsoló és a rajzolás változatlan; kritikus commit vagy <512 MiB headroom esetén a fejlesztői HUD upload bufferének allokációja elhalasztásra kerül a következő presentre (nem lesz `failed` latch). A játék drawjait nem érinti.
+- Build: exit 0; `panel::` tesztek 7/7, `residency::tests` 3/3. Az „after” futás és az azonos módszerű mérés után döntés: csak mérhető javulás esetén marad a változtatás.
+
+### Döntés a panel-gate-ről: elutasítva
+
+- `debug/metrics-after-panel-gate.json`: 7282 draws/frame, 0 fps, PM 13,60 GiB, WS 1,592 GiB, phys avail 0,96 GiB, commit avail 1,07 GiB. A baseline 762 draws/frame, 1 fps, PM 13,22 GiB, commit avail 0,32 GiB volt — **teljesen más játékállapot**, ezért a commit-különbség nem tulajdonítható a 3 MiB-os HUD-gate-nek. A PM nem csökkent, hanem nőtt. A baseline naplóban 0 `no shared buffer` és 0 `E_OUTOFMEMORY` volt, tehát nem volt melyik allokációs hibát megelőzni.
+- A változtatást visszaállítottuk (`git diff` üres a `panel.rs`-re), és a release EXE-t újraépítettük a tiszta commitból (`cargo build --locked --release -p victory`, exit 0). Nem tartunk meg mérés nélküli „-optimalizációt”.
+- A 8,29 GiB-os ETL/XML, a futási logok és a képernyőképek lokálisan is törlésre kerülnek; a kis mérési JSON-ek és a mérőscriptek megmaradnak. Csak a build/testelt, commitelt állapot kerül pushra.
