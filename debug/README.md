@@ -351,7 +351,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File 'debug\capture-window-series
    was sent to him for challenge (seq 42). No game run, no source change.
 12. Update `PROGRESS.md` and this file with command output and JSON paths.
    Commit/push only stable, built, tested state; clean PNG/log clutter after push.
-13. Server offload: the Hungary machine (Server 2016, integrated GPU only,
+13. User decision (2026-11-28): stay in the stable state — no further code
+    changes, no new game runs, no architectural change (lazy buffer sizing).
+    Release binary `0347D3EB...` unchanged, no game process, only the other
+    session's `texture.rs`/`play.ps1` edits in the tree. No RAM reduction was
+    proven, so no behavior-changing code is committed.
+14. Server offload: the Hungary machine (Server 2016, integrated GPU only,
    1000 Mbps + Tailscale, poor local net) cannot run the game or loan RAM over
    the network. Only build/log/git-mirror/artifact offload is practical, and
    only after local RAM/stability is solved.
