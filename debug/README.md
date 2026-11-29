@@ -478,6 +478,28 @@ windows by the game PID and class `sgaWindowClass`, so `avg_luma` comes from the
 title's window, not the HUD terminal. The harness refuses a stale binary and
 leaves no second game instance.
 
+### DEBUG audit disposition (2026-11-29)
+
+The final read-only GPU-core audit required no new canonical code change:
+
+- CONFIRMED stale `Views::sections` is the already-gated
+  `VICTORY_SECTION_GONE_FIX` (`inplace.rs:65-72`, `:333-344`); `=0` restores the
+  old path. No duplicate fix was applied here.
+- CONFIRMED 2 MiB sections vs renderer port 1 `arrange` is a known tradeoff,
+  documented in `crates/victory-hle/src/modules/xmem/section_mb.rs:28-33`.
+  Changing `VICTORY_SECTION_MB` in the user-owned wrapper would undo the
+  A/B-chosen `2` and edit a forbidden file, so no config change was made.
+- RELAY_COPY tearing is inactive under `VICTORY_RELAY='0'`; slot expiry,
+  compare-in-pieces, pool retention and LATE_WAIT were reported No-bug/inactive.
+  No action.
+- SPECULATIVE dstorage scattered-page temp buffer, packed mapped-budget barrier
+  and 2 MiB page bookkeeping were not minimal or were pre-existing deltas. No
+  action.
+
+The separate residency-default finding is recorded above as phase 14: rejected,
+not ported. All donor-tree edits stay uncommitted in Belobug; the canonical
+release binary is unchanged.
+
 ### Host settings / push
 
 Pagefile was changed from system-managed (`c:\pagefile.sys 0 0`) to fixed
