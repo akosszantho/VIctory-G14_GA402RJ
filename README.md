@@ -163,20 +163,23 @@ described in a comment where it is read.
 
 ### Local profile: G14 + RX 7900 XTX
 
-This fork's tested local profile lives on the `g14/local-main` branch of
+This fork's older stable profile is `g14/local-main`; the RX 6700S port is on
+the new `g14/port-6700s-final` branch of
 `https://github.com/akosszantho/VIctory-G14_GA402RJ.git`. The `origin` remote
 points upstream and returns 403 for this user, so do not push there.
 
 Start the supplied GTA 6 executable from a separate PowerShell session with:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File 'C:\Users\akosszantho\Projects\VIctory-7900XTX\scripts\play-gta6.ps1'
+powershell -NoProfile -ExecutionPolicy Bypass -File 'C:\Users\akosszantho\Projects\VIctory-7900XTX\scripts\play-gta6.ps1' -Build release
 ```
 
-That wrapper calls exactly:
+`-Build release` is the wrapper default and is explicit here for reproducibility.
+It always adds `-AutoEnter`; caller `-More @{...}` values win over the 64
+profile overrides. The wrapper calls exactly:
 
 ```powershell
-& '.\scripts\play.ps1' -Safe -ThrottleWatchdog -Build release -Exe 'C:\Users\akosszantho\Desktop\GTA6.Xbox.v1.0.2.1-CYBERLEEK\game_scarlett_master.exe'
+& '.\scripts\play.ps1' -Safe -ThrottleWatchdog -Build release -AutoEnter -Exe 'C:\Users\akosszantho\Desktop\GTA6.Xbox.v1.0.2.1-CYBERLEEK\game_scarlett_master.exe' -More $Minimum
 ```
 
 `-ThrottleWatchdog` and the 14 GiB job limit are mandatory on this machine.
@@ -203,38 +206,43 @@ those are resolved.
 A second local profile targets the RX 6700S 8 GB / 15.25 GiB host. This fork
 stays the base; Belobug, `skornuta/victory-memory-stack`,
 `DesignWithTommy/ClaudeTheftAuto` (CTA, GPL-3.0), `DoubleGhosty/cool_fox` and
-`trustno1-coder/VIctory-NVIDIA` are donors of already-proven pieces. Work is on
-local branch `port-6700s-base`. After the 240 s A/B results are recorded, it is
-pushed to a **new branch** of `g14`
+`trustno1-coder/VIctory-NVIDIA` are donors of already-proven pieces. Work was
+started on local branch `port-6700s-base` (`c134017a`) and committed/pushed as
+the **new** `g14/port-6700s-final` branch
 (`https://github.com/akosszantho/VIctory-G14_GA402RJ.git`), never to `origin`
 (the upstream fork does not accept this user) and never to `g14/main`.
 
-Every ported mechanism is behind its own `VICTORY_*` gate, default on, with
-`=0` restoring the old path for A/B. Revert patches for each phase live in
+Most ported mechanisms have their own `VICTORY_*` gate, default ON, with `=0`
+restoring the old path for A/B. The exceptions are `VICTORY_SECTION_MB` (takes
+a value; `2` is the default, `0` restores one section), `VICTORY_RELAY_COPY`
+(opt-in `=1`, inert while `VICTORY_RELAY='0'` is mandatory) and
+`VICTORY_LIST_IDLE_TRIM_S` (opt-in/off). Revert patches for each phase live in
 `C:\Users\akosszantho\AppData\Local\Temp\opencode\phase*.patch`. Mandatory rule:
 if a change worsens fps or the picture, revert **that** phase first, then
 find the cause and propose an alternative. Keep `-ThrottleWatchdog`, the 14 GiB
-job object, `VICTORY_PANEL=0`, `VICTORY_TITLE_FPS='30'`,
-`VICTORY_LEVELS_ON_DEMAND=1`, the HUD/F3 diagnostics and the read-only GTA6
-folder; no framegen, rays/BVH, BAR, `VICTORY_WINDOW_KB`, window-budget or
-pool caps, or `VICTORY_LAZY_VIRTUAL`.
+job object, the HUD/F3 diagnostics (on by default; `VICTORY_PANEL=0` is only an
+opt-in hide switch, not part of the run profile), `VICTORY_TITLE_FPS='30'`,
+`VICTORY_LEVELS_ON_DEMAND=1` and the read-only GTA6 folder; no framegen,
+rays/BVH, BAR, `VICTORY_WINDOW_KB`, window-budget or pool caps, or
+`VICTORY_LAZY_VIRTUAL`.
 
-The low-memory gates are (all default ON unless noted; `=0` restores the old
-path):
+The low-memory gates are (`=0` restores the old path unless the status column
+says otherwise):
 
-| Gate | Effect |
-|---|---|
-| `VICTORY_ALLOCATOR_TRIM`, `VICTORY_ALLOCATOR_TRIM_S=30` | Replaces command allocators older than 30 s so one huge loading frame is not kept for the run |
-| `VICTORY_SCRATCH_TRIM`, `VICTORY_BUDGET_PACK`, `VICTORY_COMPARE_PIECES` | Release scratch upload, compact the budget, compare shader writes in pieces |
-| `VICTORY_WINDOW_COALESCE` | Reuse the oldest covering loose window instead of making a duplicate |
-| `VICTORY_SECTION_MB=2` | 2 MiB title-memory sections instead of a large mapping |
-| `VICTORY_BUFFER_POOL` | 64 MiB upload/shared CPU-buffer heaps, 4 MiB cutoff, failed-growth backoff |
-| `VICTORY_SLOT_EXPIRE`, `VICTORY_SLOT_EXPIRE_MAX=128`, `VICTORY_SLOT_EXPIRE_DYNAMIC` | Null stale descriptor views; bounded sweep, dynamic bits not requeued forever |
-| `VICTORY_LANDED_LAG=4` | Landed-list recycle lag 4 instead of 16 (`=0`: 16) |
-| `VICTORY_SECTION_GONE_FIX` | Drop section mappings the title has released |
-| `VICTORY_OOM_DROP` | On `E_OUTOFMEMORY`, drop idle pool blocks at once (throttled to once per 2 s) |
-| `VICTORY_OOM_RETRY` | Retry a CPU buffer that failed with `E_OUTOFMEMORY` up to 3 times after a drop |
-| `VICTORY_LIST_IDLE_TRIM_S` | Default OFF; opt-in idle-list trim in seconds. `=30` measured worse (54 OOM vs 4) |
+| Gate | Default / A/B | Effect |
+|---|---|---|
+| `VICTORY_ALLOCATOR_TRIM`, `VICTORY_ALLOCATOR_TRIM_S=30` | ON | Replace command allocators older than 30 s so one huge loading frame is not kept for the run |
+| `VICTORY_SCRATCH_TRIM`, `VICTORY_BUDGET_PACK`, `VICTORY_COMPARE_PIECES` | ON | Release scratch upload, compact the budget, compare shader writes in pieces |
+| `VICTORY_WINDOW_COALESCE` | ON | Reuse the oldest covering loose window instead of making a duplicate |
+| `VICTORY_SECTION_MB=2` | value `2` | 2 MiB title-memory sections; `=0` restores the old single-section layout |
+| `VICTORY_BUFFER_POOL` | ON | 64 MiB upload/shared CPU-buffer heaps, 4 MiB cutoff, failed-growth backoff |
+| `VICTORY_SLOT_EXPIRE`, `VICTORY_SLOT_EXPIRE_MAX=128`, `VICTORY_SLOT_EXPIRE_DYNAMIC` | ON | Null stale descriptor views; bounded sweep, dynamic bits not requeued forever |
+| `VICTORY_LANDED_LAG=4` | ON | Landed-list recycle lag 4 instead of 16 (`=0`: 16) |
+| `VICTORY_SECTION_GONE_FIX` | ON | Drop section mappings the title has released |
+| `VICTORY_OOM_DROP` | ON | On `E_OUTOFMEMORY`, drop idle pool blocks at once (throttled to once per 2 s) |
+| `VICTORY_OOM_RETRY` | ON | Retry a CPU buffer that failed with `E_OUTOFMEMORY` up to 3 times after a drop |
+| `VICTORY_LIST_IDLE_TRIM_S` | OFF / opt-in | Idle-list trim in seconds; `=30` measured worse (54 OOM vs 4) |
+| `VICTORY_RELAY_COPY` | OFF / inert | Code gate needs `=1` **and** a relay mode; `VICTORY_RELAY='0'` is mandatory, so no A/B arm |
 
 `VICTORY_RELAY_COPY` is left in the code but inert because
 `VICTORY_RELAY='0'` is mandatory. CTA lean copy was not ported: its `CTA_MEM=1`

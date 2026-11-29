@@ -1,16 +1,18 @@
 # Debug handoff / bug ledger
 
 Read this before touching the game, builds, or branches. Append new findings here.
-Last update: 2026-11-27 (local session).
+Last update: 2026-11-29 (RX 6700S port and final A/B pass).
 
 ## Hard rules
 
 - GTA6 folder `C:\Users\akosszantho\Desktop\GTA6.Xbox.v1.0.2.1-CYBERLEEK` is
   read-only: only start its EXE. Do not edit/delete anything there.
 - Exact launch profile:
-  `& '.\scripts\play.ps1' -Safe -ThrottleWatchdog -Build release -Exe 'C:\Users\akosszantho\Desktop\GTA6.Xbox.v1.0.2.1-CYBERLEEK\game_scarlett_master.exe'`
-  User wrapper: `scripts\play-gta6.ps1` (same args, accepts `-More @{...}`).
-  `-ThrottleWatchdog` is mandatory; keep the 14 GiB job limit.
+  `& '.\scripts\play.ps1' -Safe -ThrottleWatchdog -Build release -AutoEnter -Exe 'C:\Users\akosszantho\Desktop\GTA6.Xbox.v1.0.2.1-CYBERLEEK\game_scarlett_master.exe' -More $Minimum`
+  User wrapper: `scripts\play-gta6.ps1 -Build release [-More @{...}]`; it
+  defaults to the release build, always adds `-AutoEnter`, and caller overrides
+  win over its 64 profile values. `-ThrottleWatchdog` is mandatory; keep the
+  14 GiB job limit.
 - RAM order: measure first; then VIctory-owned allocations; then proven pool/arena;
   then lazy VEH; own idle arena decommit last. No blind decommit, no unproven patch.
 - Do not set `VICTORY_HELD_LEVELS`, `VICTORY_LAZY_TEXTURES`, or
@@ -363,8 +365,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File 'debug\capture-window-series
 
 ## RX 6700S / 16 GB low-memory port (2026-11-28, in progress)
 
-Base and branch: this fork, `port-6700s-base` from `c134017a`. Belobug is a
-donor, not the base. Host: RX 6700S 8 GB, 15.25 GiB RAM. Original failure:
+Base and branch: this fork, started on `port-6700s-base` from `c134017a` and
+committed/pushed as the new `g14/port-6700s-final` branch. Belobug is a donor,
+not the base. Host: RX 6700S 8 GB, 15.25 GiB RAM. Original failure:
 `commit_total_mib=27380 / 27924`, 1066 `no shared buffer`, 908
 `no upload buffer`, 1976 `0x8007000E`, fatal `a host command list did not close`,
 about 0.3-0.5 fps. Live peak: private 15.9-16.2 GiB, windows 4732 MB over
@@ -375,8 +378,9 @@ at medium is not feasible on this host.
 ### Preserved invariants
 
 `-ThrottleWatchdog`, the 14 GiB job object, single instance, read-only GTA6
-folder, HUD/F3, `VICTORY_PANEL=0`, `VICTORY_D3D12_DEBUG`/GBV diagnostics, no
-`VICTORY_FPS`, `VICTORY_TITLE_FPS='30'`, `VICTORY_LEVELS_ON_DEMAND=1`. Never
+folder, HUD/F3 diagnostics **on** (`VICTORY_PANEL=0` is only an opt-in hide
+switch and is not set in this profile), `VICTORY_D3D12_DEBUG`/GBV diagnostics,
+no `VICTORY_FPS`, `VICTORY_TITLE_FPS='30'`, `VICTORY_LEVELS_ON_DEMAND=1`. Never
 enable framegen, rays/BVH, `VICTORY_WINDOW_KB=1024`, window-budget overrides,
 BAR, pool caps, `VICTORY_CARD_BUFFERS_MIN_MB` or `VICTORY_LAZY_VIRTUAL`. The
 user-owned `texture.rs` staging-budget eviction and `play.ps1`
@@ -385,8 +389,12 @@ logs and do not touch `scripts\play-watchdog.log`.
 
 ### Donor pieces and phases
 
-Every mechanism has its own env gate, default ON, `=0` restores the old path.
-Each phase has its own patch in
+Most mechanisms have their own env gate, default ON, with `=0` restoring the
+old path. Exceptions: `VICTORY_SECTION_MB` takes a value (`2` default, `0` old
+single-section layout), `VICTORY_RELAY_COPY` is opt-in (`=1`) and inert while
+`VICTORY_RELAY='0'` is mandatory, and `VICTORY_LIST_IDLE_TRIM_S` is opt-in/off.
+Only gates actually implemented below are claimed; donor ideas without a gate
+in this tree are not run as A/B arms. Each phase has its own patch in
 `C:\Users\akosszantho\AppData\Local\Temp\opencode\phase*.patch`; reverse-apply
 **that phase first** if A/B is worse, then investigate and propose an
 alternative. Full pre-edit diff: `backup-7900xtx-uncommitted.patch`,
@@ -417,9 +425,9 @@ alternative. Full pre-edit diff: `backup-7900xtx-uncommitted.patch`,
    guarded experiment, not an established fix. Higher device-loss risk.
 8. `VICTORY_RELAY_COPY`: profile value RESTORED to `0` (byte-for-byte
    equal to `pre-relay-play-gta6.ps1`, SHA256 36343FE7...). CONFIRMED inert in
-   this profile: `shadow.rs:945` makes `relay()` false for `VICTORY_RELAY=0`,
-   `host.rs:2886` then skips `relay_worker`, and the copy queue is made only
-   in `host.rs:5038` from that worker. The code gate (`host.rs:2919`) stays,
+   this profile: `shadow.rs:938` makes `relay()` false for `VICTORY_RELAY=0`,
+   `host.rs:3807` then skips `relay_worker`, and the copy queue is made only
+   in `host.rs:5071` from that worker. The code gate (`host.rs:2952`) stays,
    but an A/B needs `VICTORY_RELAY=1/2` explicitly, which is not approved;
    enabling it changes two switches and is not a one-switch arm.
 9. Pareto admission (`DoubleGhosty/cool_fox`): only the missing part of
@@ -468,15 +476,22 @@ reboot. The 14 GiB job cap is not binding (private already exceeded it) and is
 unchanged. Graphics Tools was not installed: logs already name the allocation
 errors, so it is only needed if `Close()` stays unexplained after A/B.
 
-Push target: `g14` -> `akosszantho/VIctory-G14_GA402RJ`, **new branch**, after
-240 s A/B results are recorded. No push to `origin` (upstream rejects this
-user), no push to `g14/main`, no force push. GTA6 folder stays read-only.
+Push target was `g14` -> `akosszantho/VIctory-G14_GA402RJ`, **new branch**,
+after the 240 s A/B results were recorded: `port-6700s-final` (first commit
+`3f20a276`, followed by docs/harness guard commits). No push to `origin`
+(upstream rejects this user), no push to `g14/main`, no force push. GTA6 folder
+stays read-only; `scripts\play-watchdog.log` stays untracked.
 
 ### A/B protocol
 
 Same save/spot/camera, single instance, 15.25 GiB cap, warm caches, full 240 s
-per arm, preserve all logs. Build each arm; diag build for memory lines,
-release build as the OOM gate. Pass criterion: no `no upload buffer`,
+per arm, preserve all logs. `scripts\bench.ps1` records the exe path, SHA256,
+mtime and repo root per arm and refuses an exe older than any `*.rs`; it copies
+`victory-child.stdout.log` / `.stderr.log` before stopping the wrapper and
+rejects a combined log with no `fps,` or `memory census` lines. Only arms from
+this harness after the port count as current A/B; older Belobug-era logs are
+donor evidence, not measurements of this tree. Build each arm; diag build for
+memory lines, release build as the OOM gate. Pass criterion: no `no upload buffer`,
 `no shared buffer`, `no read-back buffer`, `a host state prelude did not
 record`, `a host command list did not close`, device removal or GBV fault;
 record private MB/commit headroom, `host copies of title memory`,

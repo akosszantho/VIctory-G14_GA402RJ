@@ -66,7 +66,7 @@ $exeItem = Get-Item -LiteralPath $exe
 if ($newest.Count -gt 0 -and $newest[0].LastWriteTime -gt $exeItem.LastWriteTime) {
   throw "binary older than source: $exe ($($exeItem.LastWriteTime)) < $($newest[0].FullName) ($($newest[0].LastWriteTime))"
 }
-"binary=$exe mtime=$($exeItem.LastWriteTime) sha256=$((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash)"
+"binary=$exe root=$root mtime=$($exeItem.LastWriteTime) sha256=$((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash)"
 
 $running = @(Get-CimInstance Win32_Process -Filter "Name='victory.exe' OR Name='game_scarlett_master.exe'")
 if ($running.Count -gt 0) { throw "game already running; refusing to start a second instance" }
@@ -213,4 +213,10 @@ foreach ($p in @('no upload buffer', 'no shared buffer', 'host GPU failure', '0x
 }
 "--- autoenter ---"
 @($lines | Select-String -Pattern 'AutoEnter' -SimpleMatch) | Select-Object -Last 3 | ForEach-Object { $_.Line }
+$fpsCount = @($lines | Where-Object { $_ -match 'fps,' }).Count
+$memCount = @($lines | Where-Object { $_ -match 'memory census' }).Count
+"log_check fps=$fpsCount memory_census=$memCount"
+if ($fpsCount -eq 0 -or $memCount -eq 0) {
+  throw "log check failed for ${Label}: fps=$fpsCount memory_census=$memCount (see $combined)"
+}
 "done label=$Label log=$combined"
