@@ -360,3 +360,126 @@ powershell -NoProfile -ExecutionPolicy Bypass -File 'debug\capture-window-series
    1000 Mbps + Tailscale, poor local net) cannot run the game or loan RAM over
    the network. Only build/log/git-mirror/artifact offload is practical, and
    only after local RAM/stability is solved.
+
+## RX 6700S / 16 GB low-memory port (2026-11-28, in progress)
+
+Base and branch: this fork, `port-6700s-base` from `c134017a`. Belobug is a
+donor, not the base. Host: RX 6700S 8 GB, 15.25 GiB RAM. Original failure:
+`commit_total_mib=27380 / 27924`, 1066 `no shared buffer`, 908
+`no upload buffer`, 1976 `0x8007000E`, fatal `a host command list did not close`,
+about 0.3-0.5 fps. Live peak: private 15.9-16.2 GiB, windows 4732 MB over
+3652 MB of title memory, descriptor-slot-held 3772 MB, list/pass-held 3760 MB,
+280 host lists never reset. Aim: a clean 240 s run at the lowest preset; 30 fps
+at medium is not feasible on this host.
+
+### Preserved invariants
+
+`-ThrottleWatchdog`, the 14 GiB job object, single instance, read-only GTA6
+folder, HUD/F3, `VICTORY_PANEL=0`, `VICTORY_D3D12_DEBUG`/GBV diagnostics, no
+`VICTORY_FPS`, `VICTORY_TITLE_FPS='30'`, `VICTORY_LEVELS_ON_DEMAND=1`. Never
+enable framegen, rays/BVH, `VICTORY_WINDOW_KB=1024`, window-budget overrides,
+BAR, pool caps, `VICTORY_CARD_BUFFERS_MIN_MB` or `VICTORY_LAZY_VIRTUAL`. The
+user-owned `texture.rs` staging-budget eviction and `play.ps1`
+`VICTORY_TEXTURE_STAGING_MB='384'` are preserved byte-for-byte. Do not clean
+logs and do not touch `scripts\play-watchdog.log`.
+
+### Donor pieces and phases
+
+Every mechanism has its own env gate, default ON, `=0` restores the old path.
+Each phase has its own patch in
+`C:\Users\akosszantho\AppData\Local\Temp\opencode\phase*.patch`; reverse-apply
+**that phase first** if A/B is worse, then investigate and propose an
+alternative. Full pre-edit diff: `backup-7900xtx-uncommitted.patch`,
+`backup-before-memstack.patch`.
+
+1. Launcher port from Belobug (`780fdae`, `5a8010e`): `-AutoEnter`, `-Build`,
+   `scripts\bench.ps1`, profile `VICTORY_AMBIENT='constant:4'`,
+   `VICTORY_TEXTURE_BUDGET_MB='512'`, `VICTORY_TEXTURE_NO_WAIT='1'`,
+   `VICTORY_TEXTURE_FILL='1'`. 64 overrides total, unchanged count.
+2. Memory-stack trims (`skornuta/victory-memory-stack` `ac2c1ee2`, `5ba4f42e`,
+   `901d18d1`, `75d1f4f`): `VICTORY_ALLOCATOR_TRIM`,
+   `VICTORY_ALLOCATOR_TRIM_S` (30 s), `VICTORY_SCRATCH_TRIM` (10 s),
+   `VICTORY_BUDGET_PACK`, `VICTORY_COMPARE_PIECES`.
+3. Window coalescing: `VICTORY_WINDOW_COALESCE`, reuse the oldest covering
+   loose window instead of making a new one; targets the measured 680-1080 MB
+   duplicate coverage. Exact key wins, so mirror and refresh agree.
+4. Sections: `VICTORY_SECTION_MB=2` (CTA E3), 2 MiB title-memory sections; the
+   lean-copy half was skipped as unsafe for this tree. CTA is GPL-3.0,
+   https://github.com/DesignWithTommy/ClaudeTheftAuto .
+5. CPU buffer pool (`trustno1-coder/VIctory-NVIDIA` `95509b9a`, `fb798971`,
+   `0b8b6a19`): `VICTORY_BUFFER_POOL`, 64 MiB upload/shared heaps, 4 MiB
+   cutoff, failed-growth backoff, cached GPU address; `shared_buffer()` now
+   uses `residency::allocation_error()` like `upload_buffer()`.
+6. Stale slot expiry: `VICTORY_SLOT_EXPIRE`, null view before `keep(index,
+   None)`, bounded sweep, skip live-held slots. Higher visual risk.
+7. Landed-list recycling lag 16->4 (global retire lag unchanged). Earlier M2
+   attribution showed most slot/list holds are active binding, so this is a
+   guarded experiment, not an established fix. Higher device-loss risk.
+8. `VICTORY_RELAY_COPY`: profile value RESTORED to `0` (byte-for-byte
+   equal to `pre-relay-play-gta6.ps1`, SHA256 36343FE7...). CONFIRMED inert in
+   this profile: `shadow.rs:945` makes `relay()` false for `VICTORY_RELAY=0`,
+   `host.rs:2886` then skips `relay_worker`, and the copy queue is made only
+   in `host.rs:5038` from that worker. The code gate (`host.rs:2919`) stays,
+   but an A/B needs `VICTORY_RELAY=1/2` explicitly, which is not approved;
+   enabling it changes two switches and is not a one-switch arm.
+9. Pareto admission (`DoubleGhosty/cool_fox`): only the missing part of
+   host-commit admission / speculative staging / idle trim; the fork already
+   has backoff and `STAGING_KEPT=8`.
+10. Descriptor release + idle list trim (`cool_fox` `c9f654e`, `d15a711`).
+11. CTA lean copy: SKIPPED AND DOCUMENTED. CTA has no `VICTORY_CTA_MEM`; its `CTA_MEM=1` relies on a cloned translator emitting block read/write sets and per-block tiers (CTA PLAN.md:59-69,80-83,106,146-147,213,335). This fork's `LOOSE` window identity (`shadow.rs:5665-5677`) requires `find`/`mirror`/`refresh` to agree on one `Arc<Shadow>`; removing the RAM twin without those read/write sets changes shader-visible bytes. A partial gate would be misleading, so no code and no A/B arm.
+12. `VICTORY_OOM_DROP` (`residency.rs`, `pool.rs`): on `E_OUTOFMEMORY`, drop idle pool blocks immediately, throttled to once per 2 s, instead of only backing off 500 ms.
+13. `VICTORY_OOM_RETRY` (`host.rs`): `upload_buffer_own` / `shared_buffer_own` make the buffer again at most 3 times when the card returns `E_OUTOFMEMORY`, calling `allocation_error()` (and thus `VICTORY_OOM_DROP`) before each attempt. `=0` restores one attempt. `VICTORY_CMD_RETRY` was tried on command list `Reset`/`Close`, did not remove the fatal and masked OOM as `E_FAIL`, so it was reverted with `phase-cmdretry-host.patch`.
+
+### Measured 240 s arms (final binary `64044E97...`, 2026-11-29)
+
+| Arm | `0x8007000E` | `no shared` | `list did not close` | Verdict |
+|---|---|---|---|---|
+| `final-base1` (all on) | 4 | 0 | 4 | reference |
+| `final-base2` (all on) | 4 | 0 | 2 | reference |
+| `final-retryoff1` | 0 | 0 | 0 | stopped by the 120 s watchdog throttle deadline, not clean gameplay |
+| `final-retryoff2` | 33 | 29 | 2 | retry off is clearly worse |
+| `final-listtrim30` | 54 | 48 | 0 | `VICTORY_LIST_IDLE_TRIM_S='30'` rejected; gate stays opt-in/off |
+| `final-slotmax0` | 12 | 0 | 12 | unbounded sweep rejected |
+| `final-slotmax256` | 3 | 0 | 2 | no clear win over 128 |
+| `final-slotmax512` | 4 | 0 | 4 | no win; default 128 kept |
+
+Earlier paired arms on binary `76AE5E27...`: `VICTORY_OOM_RETRY` ON 2/6 OOM and
+0 upload/shared errors, OFF 27/474 OOM and 24/471 shared errors, with no fps
+regression. Together with the final pairs the retry is kept on by default.
+Residual OOMs are a startup burst; the same binary can produce 2 or hundreds of
+failures, so judge by repeated arms and churn indicators, not one count.
+A pre-existing `a host command list did not close` / prelude `did not record`
+fatal still ends most arms at about 90 s, so the full 240 s pass criterion is
+**not met**. Memory pressure and the 120 s watchdog throttle deadline are
+dominant confounders; no more game code was changed for that fatal.
+
+`scripts\bench.ps1` takes its three `PrintWindow` screenshots at about 75 s,
+while gameplay is alive, then waits out the rest of the 240 s window. It filters
+windows by the game PID and class `sgaWindowClass`, so `avg_luma` comes from the
+title's window, not the HUD terminal. The harness refuses a stale binary and
+leaves no second game instance.
+
+### Host settings / push
+
+Pagefile was changed from system-managed (`c:\pagefile.sys 0 0`) to fixed
+`c:\pagefile.sys 24576 24576` and the host rebooted. It only raises the commit
+limit; it does not fix retention. Restore with `0 0` (or `9216 9216`) plus a
+reboot. The 14 GiB job cap is not binding (private already exceeded it) and is
+unchanged. Graphics Tools was not installed: logs already name the allocation
+errors, so it is only needed if `Close()` stays unexplained after A/B.
+
+Push target: `g14` -> `akosszantho/VIctory-G14_GA402RJ`, **new branch**, after
+240 s A/B results are recorded. No push to `origin` (upstream rejects this
+user), no push to `g14/main`, no force push. GTA6 folder stays read-only.
+
+### A/B protocol
+
+Same save/spot/camera, single instance, 15.25 GiB cap, warm caches, full 240 s
+per arm, preserve all logs. Build each arm; diag build for memory lines,
+release build as the OOM gate. Pass criterion: no `no upload buffer`,
+`no shared buffer`, `no read-back buffer`, `a host state prelude did not
+record`, `a host command list did not close`, device removal or GBV fault;
+record private MB/commit headroom, `host copies of title memory`,
+`windows outside buffers`, `shown by descriptor slots`, `held by lists or the
+pass`, `host lists never reset`, fps median/p95 and screenshot visibility.
+Judge by live bytes, not cumulative `made so far` counters.

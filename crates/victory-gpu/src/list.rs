@@ -212,10 +212,10 @@ impl Detached {
     }
 }
 
-/// A host list that has run and waits to be used again, and the bytes of
-/// upload memory it keeps.
+/// A host list that has run and waits to be used again, the bytes of upload memory it keeps, and
+/// when it was put here ([`crate::host::now_ms`]).
 #[cfg(windows)]
-struct Idle(crate::host::HostList, u64);
+struct Idle(crate::host::HostList, u64, u64);
 
 // SAFETY: D3D12 objects are free-threaded, and an idle list is touched by
 // nobody until it is taken out again.
@@ -241,12 +241,98 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 #[cfg(windows)]
 const IDLE_MOST: (usize, u64) = (512, 256 << 20);
 
+/// (skornuta/victory-memory-stack, 0013/ac2c1ee2) Idle lists destroyed by the trim, for the
+/// memory line.
+#[cfg(windows)]
+pub(crate) static TRIMMED_LISTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// (0013/ac2c1ee2) `VICTORY_LIST_POOL_IDLE_S=<seconds>` overrides the age at which an idle list
+/// nobody took is destroyed, with its command allocators. With the switch on (the default) and no
+/// override, `VICTORY_ALLOCATOR_TRIM_S` (30 s) is used. The pool is last in, first out, so the
+/// oldest entries are the surplus of a spike. `VICTORY_ALLOCATOR_TRIM=0` turns this off too.
+#[cfg(windows)]
+fn idle_trim() -> Option<u64> {
+    static S: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *S.get_or_init(|| {
+        std::env::var("VICTORY_LIST_POOL_IDLE_S")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|&s| s > 0)
+            .or_else(crate::host::allocator_trim)
+    })
+}
+
+/// How many of the first of `pushed_at` (oldest first) are older than `max_age` at `now`.
+#[cfg(windows)]
+fn stale(pushed_at: impl Iterator<Item = u64>, now: u64, max_age: u64) -> usize {
+    pushed_at.take_while(|&t| now.saturating_sub(t) > max_age).count()
+}
+
 /// Whether host lists that have run are used again (on by default;
 /// `VICTORY_LIST_POOL=0`: each is made new and thrown away, as before).
 #[cfg(windows)]
 fn pools() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_POOL").is_none_or(|v| v != "0"))
+}
+
+/// `VICTORY_LIST_IDLE_TRIM_S=<seconds>` asks the once-per-second sweep to
+/// drop surplus idle lists even when no new list was pushed. Unset (default):
+/// only the push-time age trim above runs. `VICTORY_ALLOCATOR_TRIM=0` remains
+/// the master off switch.
+#[cfg(windows)]
+fn idle_trim_interval() -> Option<u64> {
+    static S: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *S.get_or_init(|| {
+        if crate::host::allocator_trim().is_none() {
+            return None;
+        }
+        std::env::var("VICTORY_LIST_IDLE_TRIM_S")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|&s| s > 0)
+    })
+}
+
+/// Drop at most 32 lists above a floor of 16, and only after the idle count
+/// stayed that low for the whole interval (low water, not the peak). Dropping
+/// outside the lock matters: a list's buffers can take milliseconds to free.
+#[cfg(windows)]
+pub(crate) fn idle_sweep() {
+    let Some(secs) = idle_trim_interval() else { return };
+    if !pools() {
+        return;
+    }
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static LOW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+    use std::sync::atomic::Ordering;
+    let now = crate::host::now_ms();
+    let last = LAST.load(Ordering::Relaxed);
+    if now < last.saturating_add(secs.saturating_mul(1000))
+        || LAST.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err()
+    {
+        return;
+    }
+    let (len, low) = {
+        let idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        (idle.0.len(), LOW.load(Ordering::Relaxed).min(idle.0.len()))
+    };
+    let n = low.saturating_sub(16).min(32);
+    LOW.store(len.saturating_sub(n), Ordering::Relaxed);
+    if n == 0 {
+        return;
+    }
+    let gone: Vec<Idle> = {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        let n = n.min(idle.0.len());
+        let gone: Vec<Idle> = idle.0.drain(..n).collect();
+        for list in &gone {
+            idle.1 = idle.1.saturating_sub(list.1);
+        }
+        gone
+    };
+    TRIMMED_LISTS.fetch_add(gone.len() as u64, Ordering::Relaxed);
+    drop(gone);
 }
 
 /// A host list open for recording: one that has run, as a title's list is
@@ -256,13 +342,13 @@ fn fresh_list() -> Option<crate::host::HostList> {
     let idle = {
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         let taken = idle.0.pop();
-        if let Some(Idle(_, bytes)) = &taken {
+        if let Some(Idle(_, bytes, _)) = &taken {
             idle.1 -= bytes;
         }
         taken
     };
     match idle {
-        Some(Idle(list, _)) => Some(list),
+        Some(Idle(list, _, _)) => Some(list),
         None => crate::host::host().and_then(|h| h.new_list().ok()),
     }
 }
@@ -289,8 +375,19 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-            idle.0.push(Idle(host, bytes));
+            let now = crate::host::now_ms();
+            idle.0.push(Idle(host, bytes, now));
             idle.1 += bytes;
+            // (0013/ac2c1ee2) Lists the frames did not need for that long go with their allocators.
+            if let Some(secs) = idle_trim() {
+                let n = stale(idle.0.iter().map(|i| i.2), now, secs.saturating_mul(1000));
+                let gone: Vec<Idle> = idle.0.drain(..n).collect();
+                idle.1 -= gone.iter().map(|i| i.1).sum::<u64>();
+                TRIMMED_LISTS.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+                drop(idle);
+                // Dropped outside the lock: a list's buffers can take milliseconds to free.
+                drop(gone);
+            }
         }
     }
 }

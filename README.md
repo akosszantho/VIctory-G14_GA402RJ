@@ -198,6 +198,57 @@ open; see [debug/README.md](debug/README.md) for the bug ledger, forbidden
 experiments and same-window A/B measurement scripts. No `cool_fox` merge until
 those are resolved.
 
+### RX 6700S / 16 GB low-memory port (2026-11-28, in progress)
+
+A second local profile targets the RX 6700S 8 GB / 15.25 GiB host. This fork
+stays the base; Belobug, `skornuta/victory-memory-stack`,
+`DesignWithTommy/ClaudeTheftAuto` (CTA, GPL-3.0), `DoubleGhosty/cool_fox` and
+`trustno1-coder/VIctory-NVIDIA` are donors of already-proven pieces. Work is on
+local branch `port-6700s-base`. After the 240 s A/B results are recorded, it is
+pushed to a **new branch** of `g14`
+(`https://github.com/akosszantho/VIctory-G14_GA402RJ.git`), never to `origin`
+(the upstream fork does not accept this user) and never to `g14/main`.
+
+Every ported mechanism is behind its own `VICTORY_*` gate, default on, with
+`=0` restoring the old path for A/B. Revert patches for each phase live in
+`C:\Users\akosszantho\AppData\Local\Temp\opencode\phase*.patch`. Mandatory rule:
+if a change worsens fps or the picture, revert **that** phase first, then
+find the cause and propose an alternative. Keep `-ThrottleWatchdog`, the 14 GiB
+job object, `VICTORY_PANEL=0`, `VICTORY_TITLE_FPS='30'`,
+`VICTORY_LEVELS_ON_DEMAND=1`, the HUD/F3 diagnostics and the read-only GTA6
+folder; no framegen, rays/BVH, BAR, `VICTORY_WINDOW_KB`, window-budget or
+pool caps, or `VICTORY_LAZY_VIRTUAL`.
+
+The low-memory gates are (all default ON unless noted; `=0` restores the old
+path):
+
+| Gate | Effect |
+|---|---|
+| `VICTORY_ALLOCATOR_TRIM`, `VICTORY_ALLOCATOR_TRIM_S=30` | Replaces command allocators older than 30 s so one huge loading frame is not kept for the run |
+| `VICTORY_SCRATCH_TRIM`, `VICTORY_BUDGET_PACK`, `VICTORY_COMPARE_PIECES` | Release scratch upload, compact the budget, compare shader writes in pieces |
+| `VICTORY_WINDOW_COALESCE` | Reuse the oldest covering loose window instead of making a duplicate |
+| `VICTORY_SECTION_MB=2` | 2 MiB title-memory sections instead of a large mapping |
+| `VICTORY_BUFFER_POOL` | 64 MiB upload/shared CPU-buffer heaps, 4 MiB cutoff, failed-growth backoff |
+| `VICTORY_SLOT_EXPIRE`, `VICTORY_SLOT_EXPIRE_MAX=128`, `VICTORY_SLOT_EXPIRE_DYNAMIC` | Null stale descriptor views; bounded sweep, dynamic bits not requeued forever |
+| `VICTORY_LANDED_LAG=4` | Landed-list recycle lag 4 instead of 16 (`=0`: 16) |
+| `VICTORY_SECTION_GONE_FIX` | Drop section mappings the title has released |
+| `VICTORY_OOM_DROP` | On `E_OUTOFMEMORY`, drop idle pool blocks at once (throttled to once per 2 s) |
+| `VICTORY_OOM_RETRY` | Retry a CPU buffer that failed with `E_OUTOFMEMORY` up to 3 times after a drop |
+| `VICTORY_LIST_IDLE_TRIM_S` | Default OFF; opt-in idle-list trim in seconds. `=30` measured worse (54 OOM vs 4) |
+
+`VICTORY_RELAY_COPY` is left in the code but inert because
+`VICTORY_RELAY='0'` is mandatory. CTA lean copy was not ported: its `CTA_MEM=1`
+needs per-block read/write sets this fork's `LOOSE` window identity cannot
+provide safely.
+
+The pagefile on this host was changed from system-managed (`0 0`) to a fixed
+`c:\pagefile.sys 24576 24576` MiB and the machine was rebooted. Restore with
+`0 0` (system-managed) or `9216 9216` and a reboot. This only raises the commit
+limit; it does not fix retained allocations. The 14 GiB job limit is not the
+binding constraint and stays unchanged. See
+[debug/README.md](debug/README.md#rx-6700s--16-gb-low-memory-port-2026-11-28)
+for the phase list, A/B protocol and donor credits.
+
 ## What is different here
 
 In short; the reasons and the measurements are in [docs/findings.md](docs/findings.md).

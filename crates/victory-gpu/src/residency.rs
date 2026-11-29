@@ -39,9 +39,24 @@ static RETRY_UPLOAD_AT: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn allocation_error(error: &windows::core::Error) {
     if error.code() == windows::Win32::Foundation::E_OUTOFMEMORY {
-        RETRY_UPLOAD_AT.fetch_max(crate::host::coarse_ms().saturating_add(500), Ordering::Relaxed);
+        let now = crate::host::coarse_ms();
+        RETRY_UPLOAD_AT.fetch_max(now.saturating_add(500), Ordering::Relaxed);
+        if oom_drop() && now >= NEXT_DROP.load(Ordering::Relaxed) {
+            NEXT_DROP.store(now.saturating_add(2000), Ordering::Relaxed);
+            crate::pool::drop_idle();
+        }
     }
 }
+
+/// Whether a refused allocation also lets go of idle pool blocks at once
+/// (`VICTORY_OOM_DROP`, on by default; `=0`: only the 500 ms upload backoff).
+/// The startup of this title asks for hundreds of 4-8 MiB CPU buffers in one
+/// burst; waiting for the next one-second sweep let the whole burst fail.
+fn oom_drop() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_OOM_DROP").is_none_or(|v| v != "0"))
+}
+static NEXT_DROP: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
     static STAGING_DEFERRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };

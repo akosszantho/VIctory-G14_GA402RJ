@@ -62,6 +62,15 @@ pub(crate) fn probe_level() -> u8 {
     *LEVEL.get_or_init(|| std::env::var("VICTORY_INPLACE_PROBE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
 }
 
+/// Whether a released section is also removed from the census list
+/// (`VICTORY_SECTION_GONE_FIX`, on by default; exact `=0` keeps the old
+/// behaviour). With 2 MiB sections the list otherwise grows for every
+/// section the title lets go.
+fn section_gone_fix() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SECTION_GONE_FIX").is_none_or(|v| v != "0"))
+}
+
 /// `VICTORY_INPLACE`: 0 (unset) off. 1: a window of title memory outside
 /// buffers that lies in private memory committed whole is not copied: a
 /// part of the title's allocation is opened as a host heap and the window
@@ -324,6 +333,9 @@ pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
 pub fn title_memory_section_gone(section: usize) {
     let whole = {
         let mut v = views_mut();
+        if section_gone_fix() {
+            v.sections.retain(|s| s.0 != section);
+        }
         let at = v.whole.iter().position(|w| w.0 == section);
         at.map(|i| v.whole.swap_remove(i).1)
     };

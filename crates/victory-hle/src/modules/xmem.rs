@@ -789,6 +789,12 @@ pub extern "system" fn XMemIsToolsMemAvailable() -> BOOL {
 // mapping is a view of consecutive slices in place of a host placeholder.
 
 const PAGE: usize = 64 << 10;
+
+// Physical pages from sections of at most `VICTORY_SECTION_MB` MiB, 2 by
+// default. Unlike the CTA source, each section here keeps this tree's
+// `VICTORY_FILE_PHYSICAL` backing and its own GPU-side census.
+mod section_mb;
+
 static PHYSICAL_ALLOC_CALLS: AtomicU64 = AtomicU64::new(0);
 static PHYSICAL_ALLOC_PAGES: AtomicU64 = AtomicU64::new(0);
 
@@ -1075,6 +1081,32 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
         return 0;
     };
+    // Sections of at most `VICTORY_SECTION_MB` MiB ([`section_mb`]); unset
+    // means 2, while `=0` and invalid values keep the old behaviour of one
+    // section for the whole request.
+    let per = section_mb::section_pages();
+    if per != usize::MAX {
+        let first = match section_mb::allocate_physical(n, per, flags) {
+            Ok(first) => first,
+            Err(error) => {
+                tracing::warn!(n, %error, "XMemAllocatePhysicalPages failed");
+                // SAFETY: checked non-null.
+                unsafe { count.write(0) };
+                return 0;
+            }
+        };
+        tracing::debug!(
+            n,
+            flags = format_args!("{flags:#x}"),
+            sections = n.div_ceil(per),
+            "XMemAllocatePhysicalPages: sections split"
+        );
+        for index in 0..n {
+            // SAFETY: the title passes room for `n` page numbers.
+            unsafe { pages.add(index).write(first + index * FRAMES) };
+        }
+        return 1;
+    }
     let Some((handle, backing)) = create_physical_section(size) else {
         let error = std::io::Error::last_os_error();
         tracing::warn!(n, %error, "XMemAllocatePhysicalPages failed");
@@ -1082,23 +1114,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         unsafe { count.write(0) };
         return 0;
     };
-    // Keep a low-volume cumulative record of the title's real physical-page
-    // requests. XMemVirtualAlloc reservations can be many GiB without
-    // committing RAM; these section allocations are the backing the title can
-    // actually map and touch.
-    let call = PHYSICAL_ALLOC_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
-    let total_pages = PHYSICAL_ALLOC_PAGES.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
-    if call.is_power_of_two() {
-        tracing::info!(
-            call,
-            pages = n,
-            total_pages,
-            total_mib = (total_pages * PAGE as u64) >> 20,
-            flags = format_args!("{flags:#x}"),
-            file_backed = backing.is_some(),
-            "XMemAllocatePhysicalPages cumulative"
-        );
-    }
+    log_physical_allocation(n, flags, backing.is_some());
     // For the GPU side's in-place census: file-backed mappings have storage.
     victory_gpu::title_memory_section(handle as usize, size as u64, on_wine() || backing.is_some());
     let section = Arc::new(Section {
@@ -1128,6 +1144,26 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         unsafe { pages.add(index).write(first + index * FRAMES) };
     }
     1
+}
+
+/// Keep a low-volume cumulative record of the title's real physical-page
+/// requests. XMemVirtualAlloc reservations can be many GiB without committing
+/// RAM; these section allocations are the backing the title can map and touch.
+/// Split requests call this once, after every section was made.
+pub(super) fn log_physical_allocation(n: usize, flags: u64, file_backed: bool) {
+    let call = PHYSICAL_ALLOC_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+    let total_pages = PHYSICAL_ALLOC_PAGES.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
+    if call.is_power_of_two() {
+        tracing::info!(
+            call,
+            pages = n,
+            total_pages,
+            total_mib = (total_pages * PAGE as u64) >> 20,
+            flags = format_args!("{flags:#x}"),
+            file_backed,
+            "XMemAllocatePhysicalPages cumulative"
+        );
+    }
 }
 
 /// Page numbers count 4 KiB frames, so a 64 KiB page's is a multiple of

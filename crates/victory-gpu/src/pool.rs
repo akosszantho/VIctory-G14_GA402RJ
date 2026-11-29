@@ -42,6 +42,7 @@ static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 /// [`SPARE_KEPT`] below 85 % ([`crate::host::keep_freed`]), else [`SPARE`].
 /// Asked once a second.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
+    reclaim_buffers(now());
     if !crate::residency::on() {
         SPARES.store(spares(memory, crate::host::keep_freed()), Ordering::Relaxed);
         return;
@@ -65,6 +66,43 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
             limit
         };
         pool.reclaim(tick, staging_limit, true);
+    }
+}
+
+/// Empty 64 MiB blocks of CPU buffers kept on the next memory tick. These
+/// are the PC's memory, and commit charge: fewer under pressure, none when
+/// commit is critical, whether or not the rest of the residency budgets are
+/// on (as with the texture and staging pools).
+fn reclaim_buffers(tick: u64) {
+    let limit = if crate::residency::critical_commit() {
+        0
+    } else if crate::residency::pressured() {
+        1
+    } else {
+        BUFFERS_KEPT
+    };
+    for buffers in [&UPLOADS, &SHARED] {
+        if let Ok(mut pool) = buffers.try_lock() {
+            pool.reclaim(tick, limit, true);
+        }
+    }
+}
+
+/// Let go of every idle block now, after a refused allocation
+/// ([`crate::residency::allocation_error`]). Only whole-empty blocks go; a
+/// buffer in use keeps its block. No lock is held across the callers.
+pub(crate) fn drop_idle() {
+    let tick = now();
+    for buffers in [&UPLOADS, &SHARED] {
+        if let Ok(mut pool) = buffers.try_lock() {
+            pool.reclaim(tick, 0, true);
+        }
+    }
+    if let Ok(mut pool) = TEXTURES.try_lock() {
+        pool.reclaim(tick, 0, true);
+    }
+    if let Ok(mut pool) = STAGING.try_lock() {
+        pool.reclaim(tick, 0, true);
     }
 }
 
@@ -280,16 +318,52 @@ impl<B: Clone> Pool<B> {
         Some((Piece { block: i, start, len }, block.memory.clone(), again))
     }
 
-    /// A new block from `make`, unless one was refused less than 500 ms ago
-    /// (codec-d/cool_fox 08e4574d: a refused 64 MiB block is not asked for
-    /// again for each small texture; the blocks there are still used).
+    /// Where a CPU buffer of `len` bytes can be cut from a block that is
+    /// there already: `None` if it is never pooled, `Some(None)` if no block
+    /// has room. CPU buffers use every block ([`Ripe::ALL`]); the blocks they
+    /// share are the PC's memory, and no list names them by index.
+    fn cut_buffer(&mut self, len: u64, align: u64, now: u64) -> Option<Option<(usize, u64)>> {
+        if len == 0 || len > BLOCK / 2 {
+            return None;
+        }
+        self.rested(now);
+        Some(self.blocks.iter_mut().enumerate().find_map(|(i, block)| Some((i, block.as_mut()?.free.take(len, align)?))))
+    }
+
+    /// Adds a block just made for a CPU buffer and cuts its piece from it.
+    fn add_and_cut_buffer(&mut self, memory: B, len: u64, align: u64) -> Option<(usize, u64)> {
+        let i = self.add(memory, 0);
+        Some((i, self.blocks[i].as_mut()?.free.take(len, align)?))
+    }
+
+    /// The piece cut at `start` of block `i`, its memory, and whether that
+    /// part was used before (for the CPU's zeroing of a reused piece).
+    fn taken_buffer(&mut self, i: usize, start: u64, len: u64) -> Option<(Piece, B, bool)> {
+        let block = self.blocks[i].as_mut()?;
+        let again = start < block.used_to;
+        block.used_to = block.used_to.max(start + len);
+        Some((Piece { block: i, start, len }, block.memory.clone(), again))
+    }
+
+    /// Whether a new block may be made now.
+    fn may_grow(&self, now: u64) -> bool {
+        now >= self.retry_growth_at
+    }
+
+    /// A refused block is not asked for again for each small buffer: the
+    /// ranges that are there stay usable (codec-d/cool_fox 08e4574d).
+    fn failed_growth(&mut self, now: u64) {
+        self.retry_growth_at = now.saturating_add(500);
+    }
+
+    /// A new block from `make`, unless one was refused less than 500 ms ago.
     fn grow(&mut self, now: u64, make: &mut impl FnMut() -> Option<B>) -> Option<B> {
-        if now < self.retry_growth_at {
+        if !self.may_grow(now) {
             return None;
         }
         let block = make();
         if block.is_none() {
-            self.retry_growth_at = now.saturating_add(500);
+            self.failed_growth(now);
         }
         block
     }
@@ -358,9 +432,46 @@ unsafe impl Send for Upload {}
 
 static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
 static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT));
+/// 64 MiB heaps of upload buffers and of shared buffers, by kind.
+static UPLOADS: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(BUFFERS_KEPT));
+static SHARED: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(BUFFERS_KEPT));
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A piece from a CPU-buffer pool, with a block made while the pool's lock
+/// is let go (the buffer-only part of `trustno1-coder/VIctory-NVIDIA`
+/// fb798971's `take_from`). Making a 64 MiB heap and waiting for it to be
+/// mapped can take a second near the card's budget; under the lock every
+/// other thread taking or returning a buffer would wait for that. The same
+/// 500 ms backoff as [`Pool::grow`] applies. `make` may race another thread
+/// making one; the extra block is a spare [`Pool::reclaim`] lets go later.
+fn take_from_buffer<B: Clone + 'static>(
+    pool: &'static Mutex<Pool<B>>,
+    len: u64,
+    align: u64,
+    mut make: impl FnMut() -> Option<B>,
+) -> Option<(Piece, B, bool)> {
+    let tick = now();
+    let mut p = lock(pool);
+    let (i, start) = match p.cut_buffer(len, align, tick)? {
+        Some(found) => found,
+        None => {
+            if !p.may_grow(tick) {
+                return None;
+            }
+            drop(p);
+            let made = make();
+            p = lock(pool);
+            let Some(memory) = made else {
+                p.failed_growth(tick);
+                return None;
+            };
+            p.add_and_cut_buffer(memory, len, align)?
+        }
+    };
+    p.taken_buffer(i, start, len)
 }
 
 /// Bytes of the pieces textures hold now.
@@ -417,13 +528,16 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
     Some((owned, memory.0, piece.start, data))
 }
 
-/// An object the host texture holds and releases when it goes: its piece
-/// is free then.
+/// An object the host texture or CPU buffer holds and releases when it
+/// goes: its piece is free then.
 #[repr(C)]
 struct Reclaim {
     methods: &'static [*const (); 3],
     references: AtomicU32,
     piece: Piece,
+    /// The pool the piece goes back to (textures, upload buffers or shared
+    /// buffers).
+    to: &'static Mutex<Pool<ID3D12Heap>>,
 }
 
 struct Methods([*const (); 3]);
@@ -460,8 +574,10 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
         let left = (*this.cast::<Reclaim>()).references.fetch_sub(1, Ordering::AcqRel) - 1;
         if left == 0 {
             let gone = Box::from_raw(this.cast::<Reclaim>());
-            HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
-            lock(&TEXTURES).give(gone.piece, now());
+            if std::ptr::eq(gone.to, &TEXTURES) {
+                HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
+            }
+            lock(gone.to).give(gone.piece, now());
         }
         left
     }
@@ -623,10 +739,27 @@ pub(crate) fn begun_before(texture: &ID3D12Resource) -> Option<u64> {
     unseen.get(&raw).copied().filter(|&begun| begun > finished)
 }
 
-/// Makes `texture` give `piece` back when the last reference to it goes.
+/// The private data a resource cut from a block holds ([`Reclaim`]).
+const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
+
+/// Whether `resource` was cut from a block of this module's.
+#[cfg(test)]
+fn in_block(resource: &ID3D12Resource) -> bool {
+    let mut size = 0u32;
+    // SAFETY: asks only for the size of the private data, if there is any.
+    unsafe { resource.GetPrivateData(&KEY, &mut size, None) }.is_ok() && size > 0
+}
+
+/// Makes `texture` give `piece` back to [`TEXTURES`] when the last
+/// reference to it goes.
 fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
-    const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
-    let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece }));
+    give_back_to(texture, piece, &TEXTURES);
+}
+
+/// Makes `texture` (a texture or a CPU buffer) give `piece` back to `to`
+/// when the last reference to it goes.
+fn give_back_to(texture: &ID3D12Resource, piece: Piece, to: &'static Mutex<Pool<ID3D12Heap>>) {
+    let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece, to }));
     // SAFETY: a COM object of ours with one reference, which this takes and
     // drops at the end; the texture takes its own.
     unsafe {
@@ -726,9 +859,205 @@ pub(crate) unsafe fn texture(
     }
 }
 
+/// Whether upload buffers and shared buffers (the PC's memory the CPU maps)
+/// of up to [`BUFFER_MOST`] are cut from 64 MiB blocks
+/// (`VICTORY_BUFFER_POOL=0`: each an allocation of its own, as before).
+///
+/// Each such buffer was a committed resource made resident on the thread
+/// that asked for it: about a millisecond each, more while the system
+/// pages. A play log counted 300-441 upload and 220-382 shared buffers per
+/// five seconds, on the threads that translate and submit the title's
+/// lists. Cut from a block, a buffer is one placement and one mapping; the
+/// block is made resident (and, for shared buffers, waited for until
+/// mapped) once per 64 MiB.
+///
+/// A piece used before is zeroed by the CPU first: callers count on a new
+/// buffer being zeros. Buffers above the cutoff are allocations of their
+/// own, so an 8 MiB shared buffer cannot be starved by the pool. The card's
+/// own buffers are not pooled: no CPU can zero them.
+pub(crate) fn buffers_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BUFFER_POOL").is_none_or(|v| v != "0"))
+}
+
+/// The largest buffer [`cpu_buffer`] cuts from a block; larger ones are
+/// allocations of their own.
+const BUFFER_MOST: u64 = 4 << 20;
+
+/// Empty blocks of buffers kept ([`reclaim_buffers`]): the PC's memory, and
+/// commit charge.
+const BUFFERS_KEPT: usize = 2;
+
+/// The piece a buffer of `size` bytes takes in a block: buffers lie at
+/// multiples of 64 KiB. `None`: larger than [`BUFFER_MOST`], not cut from a
+/// block.
+fn buffer_piece(size: u64) -> Option<u64> {
+    (size <= BUFFER_MOST).then(|| size.max(1).next_multiple_of(u64::from(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT)))
+}
+
+/// Where a buffer of [`cpu_buffer`] lies.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum CpuBuffer {
+    /// An upload buffer (`Host::upload_buffer`): the card reads it, the CPU
+    /// writes it (write-combined).
+    Upload,
+    /// A shared buffer (`Host::shared_buffer`): the PC's memory, cached,
+    /// which shaders may read and write.
+    Shared,
+}
+
+/// Buffers cut from blocks since the start, by kind (upload, shared).
+pub(crate) static CUT_BUFFERS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// A buffer of `size` bytes in a block of `kind`, mapped, all zeros: what
+/// `Host::upload_buffer` or `Host::shared_buffer` would have made. `None`:
+/// not pooled (switched off, or larger than [`BUFFER_MOST`]) or the host
+/// refused; the caller makes an allocation of its own then.
+pub(crate) fn cpu_buffer(device: &ID3D12Device, kind: CpuBuffer, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    if !buffers_on() {
+        return None;
+    }
+    const ALIGN: u64 = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64;
+    let len = buffer_piece(size)?;
+    let pool = match kind {
+        CpuBuffer::Upload => &UPLOADS,
+        CpuBuffer::Shared => &SHARED,
+    };
+    let (piece, heap, again) = take_from_buffer(pool, len, ALIGN, || {
+        let properties = match kind {
+            CpuBuffer::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
+            CpuBuffer::Shared => D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_CUSTOM,
+                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                ..Default::default()
+            },
+        };
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: BLOCK,
+            Properties: properties,
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | crate::host::not_resident(),
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain creation.
+        if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
+            crate::residency::allocation_error(&e);
+            tracing::warn!(error = %e, ?kind, "no block of buffers");
+            return None;
+        }
+        let heap = heap?;
+        let waited = crate::host::resident(device, &heap).and_then(|()| match kind {
+            CpuBuffer::Upload => Ok(()),
+            CpuBuffer::Shared => crate::host::mapped(device),
+        });
+        if let Err(e) = waited {
+            tracing::warn!(error = %e, ?kind, "a block of buffers is not resident");
+            return None;
+        }
+        Some(heap)
+    })?;
+    let (flags, state) = match kind {
+        CpuBuffer::Upload => (D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ),
+        CpuBuffer::Shared => (D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON),
+    };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: size.max(1),
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: flags,
+        ..Default::default()
+    };
+    let mut made: Option<ID3D12Resource> = None;
+    // SAFETY: the piece is no one else's; the heap lives while a piece of
+    // it is taken.
+    let placed = unsafe { device.CreatePlacedResource(&heap, piece.start, &desc, state, None, &mut made) };
+    let Some(made) = placed.ok().and(made) else {
+        lock(pool).give(piece, now());
+        return None;
+    };
+    let mut data = std::ptr::null_mut();
+    // SAFETY: the whole of a CPU-visible buffer.
+    if unsafe { made.Map(0, None, Some(&mut data)) }.is_err() || data.is_null() {
+        lock(pool).give(piece, now());
+        return None;
+    }
+    if again {
+        // SAFETY: the mapping holds `size` bytes, ours alone.
+        unsafe { std::ptr::write_bytes(data.cast::<u8>(), 0, size as usize) };
+    }
+    give_back_to(&made, piece, pool);
+    CUT_BUFFERS[kind as usize].fetch_add(1, Ordering::Relaxed);
+    #[cfg(feature = "diagnostics")]
+    crate::book::made(&made, || match kind {
+        CpuBuffer::Upload => "an upload buffer in a block".into(),
+        CpuBuffer::Shared => "a shared buffer in a block".into(),
+    });
+    Some((made, data.cast()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Buffers of at most 4 MiB are cut at 64 KiB multiples; the 8 MiB
+    /// shared buffers that starved go to their own allocation instead.
+    #[test]
+    fn buffers_up_to_four_mib_are_cut_at_multiples_of_64_kib() {
+        assert_eq!(buffer_piece(0), Some(64 << 10));
+        assert_eq!(buffer_piece(1), Some(64 << 10));
+        assert_eq!(buffer_piece(64 << 10), Some(64 << 10));
+        assert_eq!(buffer_piece((64 << 10) + 1), Some(128 << 10));
+        assert_eq!(buffer_piece(BUFFER_MOST), Some(BUFFER_MOST));
+        assert_eq!(buffer_piece(BUFFER_MOST + 1), None);
+        assert_eq!(buffer_piece(8 << 20), None);
+        assert_eq!(buffer_piece(64 << 20), None);
+    }
+
+    /// A piece that was used before is given back and, after its rest, cut
+    /// again with `again` set, so the caller zeroes the borrowed buffer.
+    #[test]
+    fn buffer_pieces_come_back_after_their_rest() {
+        let mut pool: Pool<u32> = Pool::new(BUFFERS_KEPT);
+        let make = || Some(1u32);
+        let (piece, _, again) = pool.take(BLOCK / 2, 64 << 10, 0, make).unwrap();
+        assert!(!again);
+        let (_other, _, _) = pool.take(BLOCK / 2, 64 << 10, 0, make).unwrap();
+        pool.give(piece, 0);
+        pool.rested(REST);
+        let (_, _, again) = pool.take(BLOCK / 2, 64 << 10, REST, make).unwrap();
+        assert!(again);
+    }
+
+    /// Upload and shared buffers cut from blocks are separate, mapped and
+    /// marked as cut from a block; an allocation of its own is not.
+    #[test]
+    fn buffers_cut_from_blocks_are_mapped_and_separate() {
+        let Some(host) = crate::host::host() else { return };
+        if !buffers_on() {
+            return;
+        }
+        for kind in [CpuBuffer::Upload, CpuBuffer::Shared] {
+            let a = cpu_buffer(&host.device, kind, 1000).expect("a buffer");
+            let b = cpu_buffer(&host.device, kind, 70_000).expect("a buffer");
+            assert!(in_block(&a.0) && in_block(&b.0));
+            // SAFETY: plain queries of live buffers.
+            let (at_a, at_b) = unsafe { (a.0.GetGPUVirtualAddress(), b.0.GetGPUVirtualAddress()) };
+            assert!(at_a.abs_diff(at_b) >= 1000, "{kind:?}: the buffers overlap");
+            // SAFETY: the buffers' mappings.
+            unsafe {
+                assert!(std::slice::from_raw_parts(a.1, 1000).iter().all(|&x| x == 0));
+                std::ptr::write_bytes(a.1, 0xab, 1000);
+                std::ptr::write_bytes(b.1, 0xcd, 70_000);
+            }
+        }
+        let (own, _) = host.upload_buffer_own(4096).expect("a buffer");
+        assert!(!in_block(&own));
+    }
 
     #[test]
     fn a_failed_block_is_not_retried_for_each_small_upload() {

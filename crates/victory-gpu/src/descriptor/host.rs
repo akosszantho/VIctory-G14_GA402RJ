@@ -79,6 +79,73 @@ impl Slots {
         }
         out
     }
+
+    /// Forget every bit at or above `count` (dynamic slots). Used once when
+    /// the sweep starts, to clear a queue flooded by slots it can never let
+    /// go; a title bit is left alone.
+    fn retain_below(&self, count: usize) {
+        use std::sync::atomic::Ordering::{AcqRel, Release};
+        let first = count / 64;
+        let shift = count % 64;
+        if shift == 0 {
+            for bits in self.0.iter().skip(first) {
+                bits.store(0, Release);
+            }
+        } else {
+            let keep = u64::MAX >> (64 - shift);
+            if let Some(bits) = self.0.get(first) {
+                bits.fetch_and(keep, AcqRel);
+            }
+            for bits in self.0.iter().skip(first + 1) {
+                bits.store(0, Release);
+            }
+        }
+    }
+
+    /// How many bits are set now (for the sweep's log line).
+    fn len(&self) -> usize {
+        self.0.iter().map(|b| b.load(std::sync::atomic::Ordering::Acquire).count_ones() as usize).sum()
+    }
+
+    /// At most `max` of them, starting where the last call stopped, so no
+    /// part of a large set is starved. Only the bits actually taken are
+    /// cleared: a bit set by a writer after the load survives the `fetch_and`.
+    fn take_up_to(&self, max: usize, cursor: &mut usize) -> Vec<u32> {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        let mut out = Vec::new();
+        let words = self.0.len();
+        if words == 0 || max == 0 {
+            return out;
+        }
+        let mut word = *cursor % words;
+        for _ in 0..words {
+            let old = self.0[word].load(Acquire);
+            if old != 0 {
+                let mut take_mask = u64::MAX;
+                let need = max - out.len();
+                if need < u64::BITS as usize {
+                    let mut left = old;
+                    take_mask = 0;
+                    for _ in 0..need {
+                        if left == 0 {
+                            break;
+                        }
+                        let bit = left & left.wrapping_neg();
+                        take_mask |= bit;
+                        left ^= bit;
+                    }
+                }
+                let prev = self.0[word].fetch_and(!take_mask, AcqRel);
+                Self::of(word, prev & take_mask, &mut out);
+            }
+            if out.len() >= max {
+                break;
+            }
+            word = (word + 1) % words;
+        }
+        *cursor = word;
+        out
+    }
 }
 
 /// The record each slot of a heap was last made from, and a lock for every
@@ -201,6 +268,10 @@ pub(crate) struct HostHeap {
     /// Of those and of the slots that left the set: the ones written since
     /// [`HostHeap::buffer_changes`] last took them.
     changed: Slots,
+    /// Slots that got a host resource pinned by [`HostHeap::keep`], so the
+    /// once-per-second sweep has candidates to look at instead of walking
+    /// the whole heap. A slot skipped for now is put back.
+    expire: Slots,
     /// Title slots holding a view of a texture the title may fill itself (a
     /// placed texture, a texture object), with the frame from which they
     /// are due: such a texture is uploaded when a draw reads it through a
@@ -260,6 +331,60 @@ fn spans_quick() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_SPANS_QUICK").is_none_or(|v| v != "0"))
 }
+
+/// Whether a slot whose table use is long past may let go of the resource
+/// its pin keeps alive (`VICTORY_SLOT_EXPIRE`, on; `=0`: as before, for an
+/// A/B baseline). Not a new policy knob for the title or the launcher.
+fn slot_expire() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_SLOT_EXPIRE") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SLOT_EXPIRE").is_none_or(|v| v != "0"))
+}
+
+/// How many candidates one once-per-second sweep may visit
+/// (`VICTORY_SLOT_EXPIRE_MAX`, 128 by default; `=0`: all at once, the old
+/// behaviour). `slot_sole_pin` walks every shadow table for each candidate:
+/// visiting tens of thousands in one sweep stalled gameplay on the 15 GiB
+/// host. A bounded trickle keeps the memory released without the stall.
+fn slot_expire_max() -> usize {
+    static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::env::var("VICTORY_SLOT_EXPIRE_MAX")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(128)
+    })
+}
+
+/// Whether to log one line per sweep with its work and time
+/// (`VICTORY_SLOT_EXPIRE_LOG=1`). Diagnostics only; no effect on the sweep.
+fn slot_expire_log() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SLOT_EXPIRE_LOG").is_some_and(|v| v == "1"))
+}
+
+/// Whether a dynamic slot (one past the title's heap) leaves the candidate
+/// set instead of being requeued forever (`VICTORY_SLOT_EXPIRE_DYNAMIC`, on by
+/// default; `=0` keeps the old requeue). This tree does not record which kind
+/// of view a dynamic slot copied, so no safe null view can be written there;
+/// keeping it in the set let nearly a million entries pile up, and one sweep
+/// of them stalled gameplay for 20 s while never reaching a title slot.
+fn slot_expire_dynamic() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SLOT_EXPIRE_DYNAMIC").is_none_or(|v| v != "0"))
+}
+
+/// Since the start: candidates visited, skipped because a draw read them
+/// through a table lately, skipped because a dynamic slot is taken or its
+/// view kind is not recorded here, skipped because a list, a pass or another
+/// pin holds the buffer, slots let go, and candidates whose own pin had
+/// already gone by the time the sweep reached them.
+pub(crate) static SLOT_EXPIRE_STATS: [std::sync::atomic::AtomicU64; 6] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 /// The spans of every view heap made ([`HostHeap::placed`]), for the
 /// texture code, which has no heap at hand ([`next_start`],
@@ -524,6 +649,17 @@ static FLIPS: Mutex<Vec<Flip>> = Mutex::new(Vec::new());
 /// something else: the next texture pass does.
 pub(crate) fn flip_now() {
     let _ = super::with_view_heap(HostHeap::texture_slots_flip);
+}
+
+/// Lets go of host resources kept by descriptor slots whose table use is
+/// long past, in the host's once-per-second sweep. Called from
+/// [`crate::host::sweep`]; `VICTORY_SLOT_EXPIRE=0` leaves every slot as it is.
+pub(crate) fn expire_slots() {
+    if !slot_expire() {
+        return;
+    }
+    let max = slot_expire_max();
+    let _ = super::with_view_heap(|heap| heap.expire_slots(max));
 }
 
 /// Since the start: slots made from their new view after its upload had run,
@@ -950,6 +1086,14 @@ const COPIED_GRACE: u64 = 4;
 
 /// In [`HostHeap::tabled`]: a draw read the slot in that frame.
 const TABLED_READ: u32 = 1 << 31;
+
+/// Whether a slot's last table use is past the [`TABLED_FRAMES`] grace
+/// period. A stamp of 0 (never a table's) is past it too.
+fn tabled_stamp_old(stamp: u32, frame: u64) -> bool {
+    let stamp = stamp & !TABLED_READ;
+    let now = (frame as u32).wrapping_add(1) & !TABLED_READ;
+    stamp == 0 || u64::from(now.wrapping_sub(stamp)) > TABLED_FRAMES
+}
 
 /// Since the start: writes of texture views into slots that count as a
 /// table's (due later), and slots that left the queue because a draw read
@@ -1756,6 +1900,7 @@ impl HostHeap {
             strides,
             buffers: Slots::new(count as usize),
             changed: Slots::new(count as usize),
+            expire: Slots::new((count + extra) as usize),
             textures: Mutex::new(TextureQueue { queued: queued.clone(), ..Default::default() }),
             queued,
             tabled: (0..if sampler { 0 } else { count })
@@ -2955,6 +3100,7 @@ impl HostHeap {
         let Some(slot) = self.kept.get(index as usize) else {
             return;
         };
+        let pinned = resource.is_some();
         let old = {
             use windows::core::Interface;
             let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
@@ -2964,6 +3110,13 @@ impl HostHeap {
             }
             std::mem::replace(&mut *slot, resource)
         };
+        // Only slots that got a pin of their own are candidates for the
+        // sweep. A slot made null by the ordinary paths leaves the set.
+        if pinned {
+            self.expire.put(index);
+        } else {
+            self.expire.remove(index);
+        }
         // A running submission may still read the old resource through
         // this slot.
         if let Some(old) = old {
@@ -2974,6 +3127,94 @@ impl HostHeap {
     /// What slot `index` views.
     fn kept_in(&self, index: u32) -> Option<ID3D12Resource> {
         self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// The once-per-second sweep's part for this heap: only slots that were
+    /// given a pin ([`HostHeap::expire`]), never the whole 2^18-slot heap.
+    /// A slot that cannot be let go safely is put back for the next sweep.
+    /// `max=0` visits all of them; otherwise only that many, from a rotating
+    /// start, so one sweep cannot stall a frame on `slot_sole_pin`.
+    pub(crate) fn expire_slots(&self, max: usize) {
+        if self.sampler {
+            return;
+        }
+        let started = crate::host::now_ms();
+        static CURSOR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        static PURGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        use std::sync::atomic::Ordering::Relaxed;
+        if slot_expire_dynamic() && !PURGED.swap(true, Relaxed) {
+            self.expire.retain_below(self.count as usize);
+        }
+        let mut cursor = CURSOR.load(Relaxed);
+        let candidates = if max == 0 {
+            self.expire.take()
+        } else {
+            self.expire.take_up_to(max, &mut cursor)
+        };
+        CURSOR.store(cursor, Relaxed);
+        let before = SLOT_EXPIRE_STATS.each_ref().map(|c| c.load(Relaxed));
+        let frame = crate::frame::current();
+        for index in candidates {
+            SLOT_EXPIRE_STATS[0].fetch_add(1, Relaxed);
+            if !self.expire_one(index, frame) {
+                self.expire.put(index);
+            }
+        }
+        if slot_expire_log() {
+            let after = SLOT_EXPIRE_STATS.each_ref().map(|c| c.load(Relaxed));
+            tracing::info!(
+                "slot sweep: {} ms, visited {}, no pin {}, tabled {}, dynamic {}, pinned {}, let go {}, waiting {}",
+                crate::host::now_ms() - started,
+                after[0] - before[0],
+                after[5] - before[5],
+                after[1] - before[1],
+                after[2] - before[2],
+                after[3] - before[3],
+                after[4] - before[4],
+                self.expire.len(),
+            );
+        }
+    }
+
+    /// Whether slot `index` was let go (true) or must be visited again.
+    fn expire_one(&self, index: u32, frame: u64) -> bool {
+        // Mirrors of title slots make their descriptors under this lock;
+        // taking it keeps a draw from remaking a slot while it is nulled.
+        let _made = self.made.lock(index);
+        let Some(resource) = self.kept_in(index) else {
+            SLOT_EXPIRE_STATS[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return true;
+        };
+        if index >= self.count {
+            // A dynamic slot is made for one list by copying a view; this
+            // heap does not record which kind of view it copied, so a
+            // type-correct null view cannot be written safely here. Taken
+            // slots are left alone in any case (`HostHeap::release`).
+            let next = self.next.lock().unwrap_or_else(|e| e.into_inner());
+            let taken = next.1.get((index - self.count) as usize).copied().unwrap_or(true);
+            drop(next);
+            if taken {
+                SLOT_EXPIRE_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            // It cannot be expired here. Dropping it from the set is safe:
+            // a slot made again with a pin calls `keep` and comes back.
+            return !slot_expire_dynamic();
+        }
+        if !tabled_stamp_old(self.tabled_stamp(index), frame) {
+            SLOT_EXPIRE_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return false;
+        }
+        if !crate::shadow::slot_sole_pin(&resource).unwrap_or(false) {
+            SLOT_EXPIRE_STATS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return false;
+        }
+        // `unmake` writes a null view of the slot's own kind first and only
+        // then calls `keep(None)`, which retires the old resource through
+        // the usual path. That order is what keeps a submission that still
+        // reads the slot off a freed page.
+        self.unmake(index);
+        SLOT_EXPIRE_STATS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        true
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view of `len` bytes
@@ -6165,6 +6406,64 @@ mod tests {
         let last = first + heap.dynamic - 1;
         heap.release(last, 1);
         assert_eq!(heap.dynamic(2), None);
+    }
+
+    /// The slot-expiry grace is the table-liveness window already in use,
+    /// not a second timeout: a draw that read a slot within it still wins.
+    #[test]
+    fn slot_expiry_grace_uses_the_table_liveness_window() {
+        let stamp = |frame: u64| ((frame as u32).wrapping_add(1)) & !TABLED_READ;
+        assert!(tabled_stamp_old(0, 100));
+        assert!(!tabled_stamp_old(stamp(100), 100));
+        assert!(!tabled_stamp_old(stamp(100) | TABLED_READ, 100));
+        assert!(!tabled_stamp_old(stamp(100), 100 + TABLED_FRAMES));
+        assert!(tabled_stamp_old(stamp(100), 100 + TABLED_FRAMES + 1));
+    }
+
+    /// The sweep's candidate set is the written slots only; a slot kept for
+    /// another sweep is put back without growing the set.
+    #[test]
+    fn slot_expire_candidates_are_bounded_and_requeued() {
+        let set = Slots::new(128);
+        set.put(3);
+        set.put(70);
+        assert_eq!(set.take(), [3, 70]);
+        assert!(set.take().is_empty());
+        set.put(3);
+        assert_eq!(set.take(), [3]);
+    }
+
+    /// The bounded sweep visits a few at a time, leaves the rest for later
+    /// sweeps, and can take a skipped one again when it is put back.
+    #[test]
+    fn slot_expire_budget_rotates_and_keeps_unvisited_bits() {
+        let set = Slots::new(128);
+        for i in [3, 70, 71, 100] {
+            set.put(i);
+        }
+        let mut cursor = 0;
+        assert!(set.take_up_to(0, &mut cursor).is_empty());
+        assert_eq!(set.take_up_to(2, &mut cursor), [3, 70]);
+        let mut rest = Vec::new();
+        rest.extend(set.take_up_to(2, &mut cursor));
+        rest.extend(set.take_up_to(2, &mut cursor));
+        rest.sort_unstable();
+        assert_eq!(rest, [71, 100]);
+        set.put(71);
+        assert_eq!(set.take_up_to(4, &mut cursor), [71]);
+        assert!(set.take_up_to(4, &mut cursor).is_empty());
+    }
+
+    /// The one-time purge drops dynamic candidates but keeps title slots,
+    /// including one just below a word boundary.
+    #[test]
+    fn slot_expire_purge_drops_only_dynamic_bits() {
+        let set = Slots::new(256);
+        for i in [3, 63, 64, 70, 200] {
+            set.put(i);
+        }
+        set.retain_below(128);
+        assert_eq!(set.all(u64::MAX), [3, 63, 64, 70]);
     }
 }
 

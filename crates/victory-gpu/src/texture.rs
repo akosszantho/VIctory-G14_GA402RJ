@@ -534,8 +534,61 @@ pub(crate) fn let_go_idle() {
         }
         keep
     });
+    // A hard cap for low-memory/pressure cases: streaming can sample many
+    // textures within the idle window, keeping their staging buffers alive for
+    // dedup and growing system RAM/commit. Evict oldest idle-held-only staging
+    // buffers over the budget; they can be recreated if the texture changes.
+    let budget = staging_budget_bytes();
+    let mut live: u64 = map.values().map(|s| s.bytes).sum();
+    if live > budget {
+        let mut candidates: Vec<(usize, u64, u64)> = map
+            .iter()
+            .filter(|(_, s)| Arc::strong_count(s) == 1)
+            .map(|(&k, s)| (k, s.used.load(Relaxed), s.bytes))
+            .collect();
+        candidates.sort_unstable_by_key(|&(_, used, _)| used);
+        for (k, _, b) in candidates {
+            if live <= budget {
+                break;
+            }
+            if let Some(s) = map.remove(&k) {
+                LET_GO[0].fetch_add(1, Relaxed);
+                LET_GO[1].fetch_add(s.bytes, Relaxed);
+                went += 1;
+                bytes += s.bytes;
+                live = live.saturating_sub(b);
+            }
+        }
+    }
     if went > 0 {
-        crate::host::trail(|| format!("sweep: {went} staging buffers of textures let go ({} KiB), held by no list", bytes >> 10));
+        crate::host::trail(|| {
+            format!(
+                "sweep: {went} staging buffers of textures let go ({} KiB), held by no list",
+                bytes >> 10
+            )
+        });
+    }
+}
+
+/// Bytes of staging buffers kept for texture upload dedup before idle-held-only
+/// ones are evicted. Under low-memory residency pressure this prevents staging
+/// growth from consuming system RAM/commit during texture streaming.
+pub(crate) fn staging_budget_bytes() -> u64 {
+    const MIB: u64 = 1 << 20;
+    static OVERRIDE_MB: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    if let Some(mb) = *OVERRIDE_MB.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_STAGING_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+    }) {
+        return mb.saturating_mul(MIB);
+    }
+    if crate::residency::critical_commit() {
+        128 * MIB
+    } else if crate::residency::limited_host_ram() || crate::residency::pressured() {
+        384 * MIB
+    } else {
+        1536 * MIB
     }
 }
 
@@ -1891,9 +1944,16 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
             // (`VICTORY_RESIDENCY=1`: no buffer of its own for a texture
             // picked by index while commit is short; it stays due.)
             let speculative = PICKING.get().is_some() && !BAKING.get();
+            let over_budget = live_staging_bytes().saturating_add(total) > staging_budget_bytes();
             if crate::residency::upload_refused()
-                || (speculative && !crate::residency::allow_staging_growth(false))
+                || (speculative && (!crate::residency::allow_staging_growth(false) || over_budget))
             {
+                crate::residency::note_staging_deferred();
+                return None;
+            }
+            // Non-speculative uploads can still create staging, but avoid
+            // runaway growth under severe pressure.
+            if over_budget && (crate::residency::pressured() || crate::residency::limited_host_ram()) {
                 crate::residency::note_staging_deferred();
                 return None;
             }

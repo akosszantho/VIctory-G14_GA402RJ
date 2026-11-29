@@ -11,6 +11,7 @@
 # -NoWatchdog   do not watch for memory exhaustion while the title runs
 # -ThrottleWatchdog   on pressure, suspend the title and wait for RAM instead of killing it
 # -RamCapGiB    hard commit limit for the title process (default 14; 0: none)
+# -AutoEnter    send Enter to the game's own windows so the title leaves its menu without a manual keypress
 # Run it from a normal window, not as administrator: the driver then keeps its shader cache elsewhere.
 #
 # On a machine below the fork's documented memory budget, the launcher switches
@@ -27,7 +28,8 @@ param(
     [switch]$BindOnly,
     [switch]$NoWatchdog,
     [switch]$ThrottleWatchdog,
-    [double]$RamCapGiB = 14
+    [double]$RamCapGiB = 14,
+    [switch]$AutoEnter
 )
 
 function Get-DedicatedVramGiB {
@@ -62,6 +64,112 @@ function Get-FastAdapterHint {
     # name. A bare "6700" parses as index 6700 and matches no adapter; the full
     # name cannot be mistaken for an index.
     return $pick.Name.Trim()
+}
+
+# The title only leaves its menu when a real Enter key arrives. Send it to the
+# game's own windows automatically so a run does not wait for a manual keypress.
+function Get-GameWindowHandles {
+    param([int[]]$ProcessIds)
+    if (-not ('VictoryAutoEnter' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+public static class VictoryAutoEnter {
+    public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+    [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc cb, IntPtr lParam);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr hWnd, System.Text.StringBuilder name, int max);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int cmd);
+    [DllImport("user32.dll")] public static extern uint MapVirtualKey(uint code, uint mapType);
+    [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
+    public static IntPtr[] FindGameWindows(int[] pids) {
+        // The title's real input window (sgaWindowClass) can be hidden while the
+        // HUD console is the only visible window. Include hidden top-level
+        // windows too: Send-GameEnter shows them before injecting VK_RETURN.
+        var found = new List<IntPtr>();
+        EnumWindows((h, l) => {
+            uint pid;
+            GetWindowThreadProcessId(h, out pid);
+            if (Array.IndexOf(pids, (int)pid) < 0) return true;
+            var cls = new System.Text.StringBuilder(128);
+            GetClassName(h, cls, cls.Capacity);
+            string c = cls.ToString();
+            if (c == "IME" || c == "MSCTFIME UI") return true;
+            found.Add(h);
+            return true;
+        }, IntPtr.Zero);
+        return found.ToArray();
+    }
+}
+'@
+    }
+    $handles = @([VictoryAutoEnter]::FindGameWindows($ProcessIds))
+    foreach ($procId in $ProcessIds) {
+        $p = Get-Process -Id $procId -ErrorAction SilentlyContinue
+        if ($p -and $p.MainWindowHandle -ne [IntPtr]::Zero -and $handles -notcontains $p.MainWindowHandle) {
+            $handles += $p.MainWindowHandle
+        }
+    }
+    return $handles
+}
+
+function Send-GameEnter {
+    param([int[]]$ProcessIds, [int]$TargetPid)
+    $handles = @(Get-GameWindowHandles -ProcessIds $ProcessIds)
+    $scan = [byte][VictoryAutoEnter]::MapVirtualKey(0x0D, 0)
+    foreach ($h in $handles) {
+        [void][VictoryAutoEnter]::ShowWindow($h, 5)
+        [void][VictoryAutoEnter]::SetForegroundWindow($h)
+        Start-Sleep -Milliseconds 80
+        [VictoryAutoEnter]::keybd_event(0x0D, $scan, 0, [UIntPtr]::Zero)
+        Start-Sleep -Milliseconds 60
+        [VictoryAutoEnter]::keybd_event(0x0D, $scan, 2, [UIntPtr]::Zero)
+        Start-Sleep -Milliseconds 120
+    }
+    if ($handles.Count -eq 0) {
+        # Last resort: let WScript find and activate the process' window.
+        try {
+            $shell = New-Object -ComObject WScript.Shell
+            if ($shell.AppActivate($TargetPid)) {
+                Start-Sleep -Milliseconds 150
+                $shell.SendKeys('{ENTER}')
+            }
+        } catch { }
+    }
+    return $handles.Count
+}
+
+function Test-GameplayStarted {
+    param([string]$LogPath, [int[]]$ProcessIds)
+    if (-not (Test-Path -LiteralPath $LogPath)) { return $false }
+    $last = $null
+    foreach ($line in (Select-String -LiteralPath $LogPath -Pattern ' fps,' -SimpleMatch -ErrorAction SilentlyContinue)) {
+        $last = $line.Line
+    }
+    if ($last) {
+        if ($last -match '([0-9]+(?:\.[0-9]+)?) fps,') {
+            if ([double]$Matches[1] -lt 20) { return $true }
+        }
+        if ($last -match '([0-9]+) draws/frame') {
+            if ([int]$Matches[1] -gt 50) { return $true }
+        }
+    }
+    # The window title carries live fps/draw counts too, so it notices the
+    # change a few seconds before the redirected log is flushed.
+    foreach ($procId in $ProcessIds) {
+        $p = Get-Process -Id $procId -ErrorAction SilentlyContinue
+        $title = if ($p) { $p.MainWindowTitle } else { '' }
+        if ($title -match '([0-9]+(?:\.[0-9]+)?) fps') {
+            if ([double]$Matches[1] -lt 20) { return $true }
+        }
+        if ($title -match '([0-9]+) draws/frame') {
+            if ([int]$Matches[1] -gt 50) { return $true }
+        }
+    }
+    return $false
 }
 
 function Start-MemoryWatchdog {
@@ -345,6 +453,7 @@ if ($ramGiB -lt 24 -or $vramGiB -lt 10.5) {
     $settings.VICTORY_MEMORY_CARD_MB = '128'      # by-address card copies: 128 MiB, not 4 GiB
     $settings.VICTORY_CARD_BUFFERS_MB = '64'      # title buffer mirrors on the card
     $settings.VICTORY_TEXTURE_STAGE_MB = '32'     # upload backlog per frame
+    $settings.VICTORY_TEXTURE_STAGING_MB = '384'  # cap kept staging buffers for texture dedup (system RAM/commit)
     $settings.VICTORY_WINDOW_BUDGET_MB = '512'    # defensive cap if window copies run away (run8)
     $settings.VICTORY_TEXTURE_STAGE_MS = '50'     # default 250 ms of texture work per frame
     # A decoration bake otherwise gets its own 1500 ms and 2 GiB budget per
@@ -427,8 +536,29 @@ try {
         if (-not $game.HasExited) {
             Set-ProcessMemoryLimit -ProcessId $game.Id -LimitBytes ([long]($RamCapGiB * 1GB))
         }
-        Wait-Process -Id $game.Id -ErrorAction SilentlyContinue
-        $game.Refresh()
+        $autoSent = 0
+        $autoDone = $false
+        $nextEnter = (Get-Date).AddSeconds(10)
+        $gameTitle = [IO.Path]::GetFileNameWithoutExtension($Exe)
+        while (-not $game.HasExited) {
+            Start-Sleep -Milliseconds 500
+            $windowPids = @($game.Id)
+            foreach ($p in (Get-Process -Name $gameTitle -ErrorAction SilentlyContinue)) {
+                if ($windowPids -notcontains $p.Id) { $windowPids += $p.Id }
+            }
+            if ($AutoEnter -and -not $autoDone -and $autoSent -gt 0 -and
+                (Test-GameplayStarted -LogPath $childErr -ProcessIds $windowPids)) {
+                Write-Host "$(Get-Date -Format HH:mm:ss) AutoEnter: gameplay detected after $autoSent Enter(s); done"
+                $autoDone = $true
+            }
+            if ($AutoEnter -and -not $autoDone -and $autoSent -lt 12 -and (Get-Date) -ge $nextEnter) {
+                $windows = Send-GameEnter -ProcessIds $windowPids -TargetPid $game.Id
+                $autoSent++
+                Write-Host "$(Get-Date -Format HH:mm:ss) AutoEnter: Enter #$autoSent sent to $windows game window(s)"
+                $nextEnter = (Get-Date).AddSeconds(3)
+            }
+            $game.Refresh()
+        }
         # The child does not inherit this script's pipeline redirection, so
         # replay its output here; the caller's *>&1 then captures everything.
         foreach ($f in @($childOut, $childErr)) {

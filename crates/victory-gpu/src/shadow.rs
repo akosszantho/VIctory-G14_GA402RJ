@@ -2053,6 +2053,18 @@ fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
 /// The kernel's page.
 const KERNEL_PAGE: usize = 4096;
 
+/// (skornuta/victory-memory-stack, 0024/75d1f4f) The piece a landing comparison reads at a time,
+/// a multiple of [`KERNEL_PAGE`], through one reusable buffer per refresh thread.
+const COMPARE_PIECE: usize = 1 << 20;
+
+/// (0024/75d1f4f) Whether landing comparisons are made in pieces of [`COMPARE_PIECE`]
+/// (`VICTORY_COMPARE_PIECES=0` keeps the old whole-run buffer). A thread used to keep a buffer as
+/// large as the largest range it ever compared (~270 MB across twelve threads in the source run).
+fn compare_pieces() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_COMPARE_PIECES").is_none_or(|v| v != "0"))
+}
+
 /// Whether a refresh looks if what counts as written is only what a landing
 /// put there, and then sends nothing of it up (`VICTORY_LAND_ECHO=0`: it copies
 /// and sends it, as before).
@@ -2627,6 +2639,49 @@ mod merge_tests {
     }
 }
 
+#[cfg(test)]
+mod compare_piece_tests {
+    use super::changed_runs;
+
+    /// (0024/75d1f4f) The runs found in pieces, joined at their edges, are those of one compare
+    /// of the whole: also for changes that cross an edge, end just before it, or lie next to one
+    /// across it. The test piece is smaller than [`super::COMPARE_PIECE`] but is a multiple of
+    /// [`super::KERNEL_PAGE`], so it cuts at the same places.
+    #[test]
+    fn runs_compared_in_pieces_are_those_of_the_whole() {
+        let n = 64 << 10;
+        let piece = 4096;
+        let was = vec![7u8; n];
+        let cases: &[&[(usize, usize)]] = &[
+            &[(4000, 200)],
+            &[(4095, 1), (4096, 1)],
+            &[(100, 1), (8191, 2), (9300, 5)],
+            &[(0, n)],
+            &[],
+        ];
+        for changes in cases {
+            let mut now = was.clone();
+            for &(at, len) in *changes {
+                for b in &mut now[at..at + len] {
+                    *b = 9;
+                }
+            }
+            let whole = changed_runs(&now, &was);
+            let mut pieced: Vec<(usize, usize)> = Vec::new();
+            for at in (0..n).step_by(piece) {
+                for (r, len) in changed_runs(&now[at..at + piece], &was[at..at + piece]) {
+                    let (start, len) = (at + r, len);
+                    match pieced.last_mut() {
+                        Some(last) if last.0 + last.1 == start => last.1 += len,
+                        _ => pieced.push((start, len)),
+                    }
+                }
+            }
+            assert_eq!(pieced, whole, "changes {changes:?}");
+        }
+    }
+}
+
 /// Host copies alive (also those only a list, a descriptor pass or a
 /// snapshot still holds) and the bytes of title memory they copy.
 static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
@@ -2944,6 +2999,50 @@ pub(crate) fn window_use() -> [u64; 8] {
     }
     out[7] = window();
     out
+}
+
+/// Whether a descriptor slot may let go of `resource`: it is a host copy
+/// whose only holders are the tables that find it and that slot's own pin.
+/// `None`: not one we can tell, so the caller must leave the slot alone.
+///
+/// `VICTORY_SLOT_EXPIRE` uses this rather than a plain reference count: the
+/// same copy can sit under more than one key of more than one table, and a
+/// list or a pass over the heap holds an `Arc` as well as the buffers.
+pub(crate) fn slot_sole_pin(resource: &ID3D12Resource) -> Option<bool> {
+    use std::collections::HashSet;
+    use windows::core::Interface;
+    let raw = resource.as_raw();
+    let mut copies = HashSet::new();
+    let mut found: Option<Arc<Shadow>> = None;
+    let mut note = |shadow: &Arc<Shadow>| {
+        if shadow.buffer.as_raw() == raw {
+            copies.insert(Arc::as_ptr(shadow) as usize);
+            if found.is_none() {
+                found = Some(shadow.clone());
+            }
+        }
+    };
+    for shadow in LOOSE.read().unwrap_or_else(|e| e.into_inner()).values() {
+        note(shadow);
+    }
+    for (shadow, _) in EXACT.lock().unwrap_or_else(|e| e.into_inner()).1.values() {
+        note(shadow);
+    }
+    for entry in buffers_read().values() {
+        if let Some(shadow) = &entry.shadow {
+            note(shadow);
+        }
+    }
+    let found = found?;
+    // The clone above is ours: whatever is left is what the tables, lists
+    // and passes hold. A copy under several keys is still one host buffer.
+    let outside = Arc::strong_count(&found).saturating_sub(1);
+    if outside != copies.len() {
+        return Some(false);
+    }
+    // One reference per copy, plus the descriptor slot's own: any more is
+    // another slot, a list not yet reset, or a pass over the heap.
+    Some(crate::host::references(resource) as usize == copies.len() + 1)
 }
 
 #[cfg(feature = "diagnostics")]
@@ -4405,31 +4504,42 @@ impl Shadow {
             }
         }
         TITLE.with_borrow_mut(|title| {
+            // (0024/75d1f4f) With the switch, one 1 MiB buffer holds each piece in turn; without
+            // it the buffer grows to the whole run, as before. Pieces end on a 1 MiB boundary,
+            // so a 4 KiB landing page is never split.
+            let step = if compare_pieces() { COMPARE_PIECE } else { usize::MAX };
             for (from, to, noted) in runs {
                 if !noted {
                     self.copy(from, to);
                     continue;
                 }
-                title.resize(to - from, 0);
-                // (Pages that are not there read as zeros.)
-                crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, to - from, false);
-                let mut at = from;
-                while at < to {
-                    let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
-                    let title = &title[at - from..next - from];
-                    // SAFETY: inside the mapping of the copy's CPU side, which
-                    // nothing else reads or writes there: no shader's range
-                    // holds it, and the parts of a refresh lie apart.
-                    let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), next - at) };
-                    if title == held {
-                        ECHO[0].fetch_add((next - at) as u64, Ordering::Relaxed);
-                    } else {
-                        ECHO[1].fetch_add((next - at) as u64, Ordering::Relaxed);
-                        held.copy_from_slice(title);
-                        self.changed(at - start, next - start);
-                        self.card_changed(at - start, next - start);
+                let mut piece = from;
+                while piece < to {
+                    let end = ((piece.saturating_add(step - 1)) / step * step).min(to);
+                    let n = end - piece;
+                    title.clear();
+                    title.resize(n, 0);
+                    // (Pages that are not there read as zeros.)
+                    crate::host::copy_mapped(title.as_mut_ptr(), piece as *const u8, n, false);
+                    let mut at = piece;
+                    while at < end {
+                        let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(end);
+                        let title = &title[at - piece..next - piece];
+                        // SAFETY: inside the mapping of the copy's CPU side, which
+                        // nothing else reads or writes there: no shader's range
+                        // holds it, and the parts of a refresh lie apart.
+                        let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), next - at) };
+                        if title == held {
+                            ECHO[0].fetch_add((next - at) as u64, Ordering::Relaxed);
+                        } else {
+                            ECHO[1].fetch_add((next - at) as u64, Ordering::Relaxed);
+                            held.copy_from_slice(title);
+                            self.changed(at - start, next - start);
+                            self.card_changed(at - start, next - start);
+                        }
+                        at = next;
                     }
-                    at = next;
+                    piece = end;
                 }
             }
         });
@@ -5552,6 +5662,63 @@ fn fine() -> bool {
     tails() || window() < WINDOW
 }
 
+/// Whether an ask outside buffers may reuse a loose window that already
+/// covers it instead of making one on the window grid (`find`, mirror and
+/// refresh all come through [`loose`], so they agree on the copy).
+/// `VICTORY_WINDOW_COALESCE=0` keeps exact keys only, as before.
+///
+/// Measured on the 7900 XTX: 680 MB of duplicate coverage at 240 s and
+/// 1,080 MB at OOM, with 4,240/4,732 MB of windows over 3,560/3,652 MB of
+/// title memory. An exact key wins below, and among covering windows the
+/// oldest does: a descriptor slot keeps the window it was made from when a
+/// longer one appears later.
+fn window_coalesce() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOW_COALESCE").is_none_or(|v| v != "0"))
+}
+
+/// The end a covering window must reach for an ask of `[address, end)`: the
+/// end of its 4 MiB cell when it has no length (a root view reads to it),
+/// otherwise the ask's own end.
+fn cover_end(address: u64, end: u64, unsized_ask: bool) -> u64 {
+    if unsized_ask {
+        (address & !(WINDOW - 1)).saturating_add(WINDOW)
+    } else {
+        end
+    }
+}
+
+/// The last 64 loose windows that begin at or below `address`: the bounded
+/// look-back `lookup` uses for title buffers, in key order (largest key
+/// first, so the longest at the same start comes first).
+fn look_back(map: &BTreeMap<(u64, u64), Arc<Shadow>>, address: u64) -> impl Iterator<Item = (u64, u64)> + '_ {
+    map.range(..=(address, u64::MAX)).rev().take(64).map(|(key, _)| *key)
+}
+
+/// Of windows (start, bytes; creation number) that hold all of `[address,
+/// end)`, the one made first. Oldest, not longest: a window made later for a
+/// neighbouring ask must not make a slot refresh a different copy from the
+/// one its descriptor was made on.
+fn oldest_covering(
+    windows: impl Iterator<Item = ((u64, u64), u64)>,
+    address: u64,
+    end: u64,
+) -> Option<(u64, u64)> {
+    windows
+        .filter(|&((start, bytes), _)| start <= address && start.saturating_add(bytes) >= end)
+        .min_by_key(|&(_, id)| id)
+        .map(|(key, _)| key)
+}
+
+/// The existing loose window an ask of `[address, end)` may reuse, if any.
+fn covering(map: &BTreeMap<(u64, u64), Arc<Shadow>>, address: u64, end: u64) -> Option<(u64, u64)> {
+    oldest_covering(
+        look_back(map, address).map(|key| (key, map.get(&key).map_or(u64::MAX, |s| s.id()))),
+        address,
+        end,
+    )
+}
+
 /// For the memory line: the bytes of title memory the windows alive lie
 /// over (each byte once), beside the windows' own bytes in
 /// [`memory`]: the difference is memory that is in more than one window,
@@ -5674,6 +5841,7 @@ static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::
 fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
     let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
+    let needs = cover_end(address, end, unsized_ask);
     // Under the lock, with the handing out: see `let_go_idle`.
     let note = |shadow: &Shadow| {
         // (Read first: the lines are shared by all recording threads.)
@@ -5698,6 +5866,17 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
             note(shadow);
             return Some(shadow.clone());
         }
+        // A covering window stands in for the one this ask would make. Exact
+        // keys, then the oldest covering window, win, so a slot keeps the
+        // window it was made from; mirror and refresh see the same key (both
+        // go through `find`).
+        if window_coalesce()
+            && let Some(key) = covering(&map, address, needs)
+            && let Some(shadow) = map.get(&key)
+        {
+            note(shadow);
+            return Some(shadow.clone());
+        }
     }
     let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
     let (start, len) = if unsized_ask && tails() {
@@ -5713,6 +5892,16 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         named
     };
     if let Some(shadow) = map.get(&(start, len)) {
+        note(shadow);
+        return Some(shadow.clone());
+    }
+    // Same lookup under the write lock: an ask with a tail, or one that may
+    // take any window, reaches here too, and a race can make its named key
+    // appear between the read above and this one.
+    if window_coalesce()
+        && let Some(key) = covering(&map, address, needs)
+        && let Some(shadow) = map.get(&key)
+    {
         note(shadow);
         return Some(shadow.clone());
     }
@@ -5860,8 +6049,8 @@ pub(crate) fn exact_line(frames: f64) {
 #[cfg(test)]
 mod window_tests {
     use super::{
-        WINDOW, cover, default_card_limits_mb, grid, holder, longest_tail, resolve_card_limits,
-        tail_of, window_of, window_victims,
+        WINDOW, cover, cover_end, default_card_limits_mb, grid, holder, longest_tail, oldest_covering,
+        resolve_card_limits, tail_of, window_of, window_victims,
     };
 
     #[test]
@@ -5932,6 +6121,40 @@ mod window_tests {
         // Of two as long, the one that begins lower.
         let two = [(cell + 0x8_0000, 0x8_0000), (cell + 0x4_0000, 0x8_0000)];
         assert_eq!(holder(two.into_iter(), ask, end), Some((cell + 0x4_0000, 0x8_0000)));
+    }
+
+    /// A covering window for an ask without a length must reach the end of
+    /// the ask's 4 MiB cell, not just the single byte the ask names.
+    #[test]
+    fn a_covering_window_reaches_an_unsized_asks_cell_end() {
+        let cell = 0xd_1200_0000u64;
+        let ask = cell + 0x9_0000;
+        let sized = ask + 0x2_0000;
+        assert_eq!(cover_end(ask, ask + 1, true), cell + WINDOW);
+        assert_eq!(cover_end(ask, sized, false), sized);
+        let half = (cell, 0x10_0000);
+        assert_eq!(holder([half].into_iter(), ask, sized), Some(half));
+        assert_eq!(holder([half].into_iter(), ask, cover_end(ask, ask + 1, true)), None);
+        let whole = (cell, WINDOW);
+        assert_eq!(holder([half, whole].into_iter(), ask, cover_end(ask, ask + 1, true)), Some(whole));
+    }
+
+    /// A coalesced ask keeps the covering window that was there first, even
+    /// when a longer one is made later for a neighbouring ask.
+    #[test]
+    fn a_coalesced_ask_keeps_the_oldest_covering_window() {
+        let cell = 0xd_1200_0000u64;
+        let ask = cell + 0x9_0000;
+        let end = ask + 0x1000;
+        let first = (cell, 0x10_0000);
+        let longer = (cell, 0x20_0000);
+        let newer = (cell + 0x8_0000, 0x8_0000);
+        assert_eq!(
+            oldest_covering([(first, 7), (longer, 9), (newer, 11)].into_iter(), ask, end),
+            Some(first)
+        );
+        assert_eq!(oldest_covering([(newer, 11)].into_iter(), ask, end), Some(newer));
+        assert_eq!(oldest_covering([((cell, 0x8_0000), 1)].into_iter(), ask, end), None);
     }
 
     /// What windows lie over counts each byte once.
