@@ -400,6 +400,16 @@ in this tree are not run as A/B arms. Each phase has its own patch in
 alternative. Full pre-edit diff: `backup-7900xtx-uncommitted.patch`,
 `backup-before-memstack.patch`.
 
+Descriptor-slot layers are stacked: reverse them in this order —
+`phase-slotdyn-descriptor.patch`, `phase-slotstat-descriptor.patch`,
+`phase-slotbudget-descriptor.patch`, then `phase-slote-descriptor-host.patch`.
+Checking `phase-slote-descriptor-host.patch` alone on the final tree fails
+because the later slot gates sit on top of it; after reversing the three later
+patches in a scratch copy, all slot patches reverse with exit 0. `host.rs` and
+`shadow.rs` also contain the independent `VICTORY_LANDED_LAG` / other hunks, so
+their post-snapshot hashes are not expected to match the original `*.after`
+snapshots byte-for-byte even though the slot hunks are intact.
+
 1. Launcher port from Belobug (`780fdae`, `5a8010e`): `-AutoEnter`, `-Build`,
    `scripts\bench.ps1`, profile `VICTORY_AMBIENT='constant:4'`,
    `VICTORY_TEXTURE_BUDGET_MB='512'`, `VICTORY_TEXTURE_NO_WAIT='1'`,
